@@ -5,6 +5,7 @@ Telegram userbot для быстрых комментариев под пост�
 ## Файлы
 
 - `giveaway_sniper.py` — основной скрипт
+- `make_session.py` — одноразовый помощник для получения `TELEGRAM_SESSION`
 - `requirements.txt` — зависимости
 - `channels.txt` — список каналов
 - `.github/workflows/run.yml` — запуск в GitHub Actions
@@ -14,7 +15,7 @@ Telegram userbot для быстрых комментариев под пост�
 В **Settings → Secrets and variables → Actions** добавьте:
 
 - `API_ID`
-- `API_HASH`
+- `API_HASH` — 32 hex-символа
 - `TELEGRAM_SESSION` — строка `StringSession` от авторизованного аккаунта
 - `GEMINI_API_KEY` — по желанию, для постов типа Б
 
@@ -34,16 +35,19 @@ python giveaway_sniper.py
 
 ## Получение TELEGRAM_SESSION
 
-На авторизованном устройстве:
+На авторизованном устройстве скачайте `make_session.py` и выполните:
+
+```bash
+API_ID=36784848 API_HASH=ВАШ_ПОЛНЫЙ_API_HASH python make_session.py
+```
+
+Либо вручную:
 
 ```python
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-API_ID = 36784848
-API_HASH = "ВАШ_ПОЛНЫЙ_API_HASH"
-
-with TelegramClient(StringSession(), API_ID, API_HASH) as client:
+with TelegramClient(StringSession(), 36784848, "ВАШ_ПОЛНЫЙ_API_HASH") as client:
     client.start()
     print(client.session.save())
 ```
