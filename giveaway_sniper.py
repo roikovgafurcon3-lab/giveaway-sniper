@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Ловля раздач в комментариях Telegram-каналов.
+Тип А — просто успеть написать, тип Б — AI-ответ на вопрос, тип В — точный факт.
+
+Локальный запуск: python giveaway_sniper.py
+В GitHub Actions: секреты API_ID, API_HASH, TELEGRAM_SESSION, GEMINI_API_KEY.
+"""
+
+import asyncio
+import os
+import random
+import re
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+
+from telethon import TelegramClient, errors, events, utils
+from telethon.sessions import StringSession
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import GetDiscussionMessageRequest
+from telethon.tl.types import Channel, PeerChannel, User
+
+try:
+    from google import genai
+    from google.genai import types as genai_types
+except ImportError:
+    genai = None
+    genai_types = None
+
+try:
+    from telethon.tl.functions.payments import GetUserStarGiftsRequest
+except ImportError:
+    GetUserStarGiftsRequest = None
+
+# ========================= НАСТРОЙКИ =========================
+
+# Значения берутся из переменных окружения (GitHub Secrets / Termux),
+# а если их нет — используются заглушки ниже.
+API_ID = int(os.getenv("API_ID", "0") or "0")
+API_HASH = os.getenv("API_HASH", "PUT_YOUR_API_HASH_HERE").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "PUT_YOUR_GEMINI_API_KEY_HERE").strip()
+TELEGRAM_SESSION = os.getenv("TELEGRAM_SESSION", "").strip()
+
+AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")
+AI_TIMEOUT = float(os.getenv("AI_TIMEOUT", "15"))
+AI_MAX_CONCURRENT = int(os.getenv("AI_MAX_CONCURRENT", "4"))
+MAX_AI_CHARS = 350
+
+SESSION_NAME = os.getenv("SESSION_NAME", "giveaway_sniper")
+BASE_DIR = Path(__file__).resolve().parent
+CHANNELS_FILE = BASE_DIR / "channels.txt"
+DB_FILE = BASE_DIR / "seen.db"
+
+RELOAD_INTERVAL = 60
+AUTO_JOIN_CHANNELS = True
+AUTO_JOIN_DISCUSSION = True
+LOG_ALL_POSTS = os.getenv("LOG_ALL_POSTS", "0") in ("1", "true", "True")
+
+TYPE_A_MIN_DELAY = 0.6
+TYPE_A_MAX_DELAY = 1.8
+TYPE_A_COMMENTS = [
+    "Можно мне пожалуйста!",
+    "Успел!",
+    "Я тут, можно мне?",
+    "Мне пожалуйста",
+]
+
+# ========================= ФИЛЬТР =========================
+
+TRIGGER_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"перв(?:ому|ым|ыми|ые|ых|ый|ая|ое|ую|ой|ого)"
+    r"|кто\s+перв\w*"
+    r"|напиш\w*"
+    r"|выбер\w*"
+    r"|закин\w*"
+    r"|подар\w*"
+    r"|звезд\w*"
+    r"|мишк\w*"
+    r"|нфт\w*"
+    r"|nft\w*"
+    r"|star\w*"
+    r"|gift\w*"
+    r")(?!\w)",
+    re.IGNORECASE,
+)
+
+STOP_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"реклам\w*"
+    r"|партнер\w*"
+    r"|бот(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
+    r"|реферал\w*"
+    r"|заплат\w*"
+    r"|оплат\w*"
+    r"|платн\w*"
+    r"|промокод\w*"
+    r"|казино"
+    r"|ставк\w*"
+    r")(?!\w)",
+    re.IGNORECASE,
+)
+
+PROFILE_FACT_RE = re.compile(
+    r"(?:"
+    r"сколько\s+(?:у\s+(?:меня|тебя|автора|него|нее)\s+)?"
+    r"(?:подар\w*|звезд\w*|уров\w*|лет|друз\w*|подписчик\w*)"
+    r"|какой\s+(?:у\s+(?:меня|тебя|автора|него|нее)\s+)?"
+    r"(?:уровень|уровня|возраст|номер|цвет)"
+    r"|какое\s+(?:число|цифр\w*)\s+(?:(?:я|автор|он|она)\s+)?загад\w*"
+    r"|загад\w*\s+(?:число|цифр\w*)"
+    r"|угад\w*\s+(?:число|цифр\w*)"
+    r"|(?:подар\w*|звезд\w*|уров\w*)\s+(?:в|на)\s+профил\w*"
+    r"|(?:что|сколько|какой|какая|какое|какие)\s+[^.!?\n]{0,30}профил\w*"
+    r"|профил\w*[^.!?\n]{0,25}(?:подар\w*|уров\w*|звезд\w*)"
+    r")",
+    re.IGNORECASE,
+)
+
+CREATIVE_RE = re.compile(
+    r"(?:"
+    r"расскаж\w*"
+    r"|рассказ\w*"
+    r"|истори\w*"
+    r"|стих\w*"
+    r"|сочин\w*"
+    r"|придум\w*"
+    r"|опиш\w*"
+    r"|объясн\w*"
+    r"|подел\w*"
+    r"|выбер\w*"
+    r"|вопрос\w*"
+    r"|ответь\w*\s+на\s+вопрос"
+    r"|почему\s+(?:именно\s+)?(?:тебе|тебя|ты|вам|вас|вы)"
+    r"|почему\s+именно"
+    r"|как\s+(?:ты\s+|вы\s+|буд\w*|планиру\w*|собира\w*)?"
+    r"[^.!?\n]{0,35}(?:праздн\w*|встреч\w*|отмет\w*|нов\w+\s+год|нг)"
+    r"|что\s+(?:бы\s+ты|ты|вы)\s+[^.!?\n]{0,30}"
+    r"(?:сдела\w*|взял\w*|выбрал\w*|сказал\w*|подарил\w*|пожела\w*)"
+    r"|за\s+что\s+(?:ты|вы|тебя|вас)"
+    r"|тво[йяе]\w*\s+(?:любим\w*|планы|истори\w*|мнение|ассоциац\w*)"
+    r"|напиш\w*\s+(?:стих\w*|истори\w*|рассказ\w*|сочин\w*|пожела\w*|ответ\w*)"
+    r"|как\s+буд\w*\s+(?:праздн\w*|встреч\w*|отмеч\w*)"
+    r")",
+    re.IGNORECASE,
+)
+
+A_REQUEST_RE = re.compile(
+    r"(?:"
+    r"перв(?:ому|ым|ыми|ые|ых|ый|ая|ое|ую|ой|ого)"
+    r"|кто\s+перв\w*"
+    r"|успей\w*"
+    r"|быстр\w*"
+    r"|закин\w*"
+    r"|(?:напиш\w*|остав\w*|пиш\w*)[^.!?\n]{0,30}коммент\w*"
+    r")",
+    re.IGNORECASE,
+)
+
+QUESTION_WORD_RE = re.compile(
+    r"(?<!\w)(?:как|почему|зачем|что|чем|кто|где|когда|"
+    r"какой|какая|какое|какие|сколько|твой|твоя|твое|твои)(?!\w)",
+    re.IGNORECASE,
+)
+
+GIFT_WORD_RE = re.compile(
+    r"(?:подар\w*|мишк\w*|нфт\w*|nft\w*|gift\w*)",
+    re.IGNORECASE,
+)
+
+# ========================= AI SYSTEM PROMPT =========================
+
+AI_SYSTEM_PROMPT = """Ты обычный человек из Telegram, который быстро пишет комментарий с телефона под постом с раздачей. Твоя задача — ответить на задание из поста так, будто это пишет живой человек, а не нейросеть.
+
+Правила:
+1. Пиши просто, разговорно, без пафоса, без канцелярита и без ИИ-клише. Как будто печатаешь быстро с телефона.
+2. Запрещены слова и обороты: «безусловно», «поистине», «волшебство», «волшебный», «уютный вечер в кругу близких», «незабываемый», «незабываемо», «важно отметить», «в заключение», «не могу не отметить», «атмосферный», «восхитительный», «потрясающий», «магический», «идеальный».
+3. Длина ответа: 1–2 коротких предложения. Если просят стих — ровно 4 простые строчки.
+4. Не используй длинное тире (—) и кавычки-ёлочки («»). Смайликов максимум один, а лучше вообще без них.
+5. Если просят стих — сделай простой, чуть неровный, жизненный и с юмором, как будто человек придумал его за 15 секунд.
+6. Если спрашивают, как будешь праздновать Новый год или что-то личное, отвечай от первого лица максимально приземлённо. Например: «да дома с семьей посижу, салаты поем да в телефон позалипаю, без лишнего пафоса».
+7. Не выдумывай точные факты и числа о профиле автора: количество подарков, уровень, загаданное число. Если факт неизвестен, не называй случайное число.
+8. Пиши на языке поста: на русском — по-русски, на другом языке — на нём.
+9. Верни только текст комментария. Без пояснений, без кавычек вокруг ответа, без подписи и без markdown."""
+
+# ========================= СОСТОЯНИЕ =========================
+
+client = None
+ai_client = None
+ai_semaphore = None
+channels_by_peer = {}
+channel_titles = {}
+known_identifiers = set()
+discussion_cache = {}
+joined_discussions = set()
+background_tasks = set()
+
+# ========================= БАЗА / ЛОГИ =========================
+
+db = sqlite3.connect(DB_FILE, check_same_thread=False)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute(
+    """
+    CREATE TABLE IF NOT EXISTS seen_posts (
+        chat_id INTEGER NOT NULL,
+        msg_id INTEGER NOT NULL,
+        processed_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, msg_id)
+    )
+    """
+)
+db.commit()
+
+
+def log(message):
+    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
+def is_seen(chat_id, msg_id):
+    cur = db.execute(
+        "SELECT 1 FROM seen_posts WHERE chat_id = ? AND msg_id = ?",
+        (chat_id, msg_id),
+    )
+    return cur.fetchone() is not None
+
+
+def mark_seen(chat_id, msg_id):
+    db.execute(
+        "INSERT OR IGNORE INTO seen_posts (chat_id, msg_id, processed_at) "
+        "VALUES (?, ?, ?)",
+        (chat_id, msg_id, int(time.time())),
+    )
+    db.commit()
+
+
+def normalize_text(text):
+    text = (text or "").lower().replace("ё", "е")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def make_snippet(text, limit=90):
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return "(без текста)"
+    return clean[:limit] + ("…" if len(clean) > limit else "")
+
+
+def post_lag_seconds(message):
+    date = getattr(message, "date", None)
+    if date is None:
+        return 0.0
+    try:
+        return max(0.0, time.time() - date.timestamp())
+    except Exception:
+        return 0.0
+
+
+def plural_ru(n, forms=("подарок", "подарка", "подарков")):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return forms[0]
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return forms[1]
+    return forms[2]
+
+
+# ========================= AI =========================
+
+def sanitize_ai_text(text):
+    text = (text or "").strip()
+    text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
+    text = re.sub(
+        r"^(?:комментарий|ответ|текст)\s*[:\-]\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = text.strip().strip("\"'")
+    for ch in ("«", "»", "“", "”", "„"):
+        text = text.replace(ch, "")
+    text = text.replace(" — ", ", ").replace("—", "-").replace("–", "-")
+
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    text = "\n".join(line for line in lines if line).strip()
+
+    if len(text) > MAX_AI_CHARS:
+        cut = text[:MAX_AI_CHARS]
+        idx = max(cut.rfind("\n"), cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+        if idx >= 60:
+            text = cut[: idx + 1].rstrip()
+        else:
+            text = cut.rstrip()
+
+    return text
+
+
+async def generate_ai_reply(post_text):
+    if ai_client is None or ai_semaphore is None or genai_types is None:
+        return None
+
+    contents = (
+        "Текст поста с раздачей:\n"
+        f"{post_text[:1800]}\n\n"
+        "Напиши один короткий комментарий-ответ на задание из поста. "
+        "Верни только текст комментария."
+    )
+
+    async with ai_semaphore:
+        try:
+            response = await asyncio.wait_for(
+                ai_client.aio.models.generate_content(
+                    model=AI_MODEL,
+                    contents=contents,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=AI_SYSTEM_PROMPT,
+                        temperature=0.9,
+                        max_output_tokens=170,
+                    ),
+                ),
+                timeout=AI_TIMEOUT,
+            )
+            try:
+                raw = response.text or ""
+            except Exception:
+                raw = ""
+            return sanitize_ai_text(raw) or None
+        except asyncio.TimeoutError:
+            log(f"⚠️ AI не ответил за {AI_TIMEOUT:.0f} сек")
+            return None
+        except Exception as e:
+            log(f"⚠️ Ошибка AI: {type(e).__name__}: {e}")
+            return None
+
+
+# ========================= КЛАССИФИКАТОР =========================
+
+def classify_post(norm):
+    """Возвращает тип задания: А, Б или В."""
+    if PROFILE_FACT_RE.search(norm):
+        return "В"
+    if CREATIVE_RE.search(norm):
+        return "Б"
+    if A_REQUEST_RE.search(norm):
+        return "А"
+    if "?" in norm and QUESTION_WORD_RE.search(norm):
+        return "Б"
+    return "А"
+
+
+# ========================= ФАЙЛ КАНАЛОВ =========================
+
+def ensure_channels_file():
+    if not CHANNELS_FILE.exists():
+        CHANNELS_FILE.write_text(
+            "# Каналы для мониторинга: по одному в строке — @username или ID (-100...)\n"
+            "# Примеры:\n"
+            "# @some_channel\n"
+            "# -1001234567890\n",
+            encoding="utf-8",
+        )
+
+
+def normalize_identifier(raw):
+    s = (raw or "").split("#", 1)[0].strip().strip("\"'")
+    if not s:
+        return None
+
+    if s.startswith(("https://t.me/", "http://t.me/", "t.me/")):
+        s = s.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+        if not s or s.startswith("+") or s.startswith("joinchat"):
+            return None
+        s = "@" + s
+
+    if s.startswith("@"):
+        return s if len(s) >= 2 else None
+
+    if s.lstrip("-").isdigit():
+        return str(int(s))
+
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", s):
+        return "@" + s
+
+    return None
+
+
+def read_channel_identifiers():
+    ensure_channels_file()
+    result = []
+    seen = set()
+    for line in CHANNELS_FILE.read_text(encoding="utf-8").splitlines():
+        ident = normalize_identifier(line)
+        if ident and ident.casefold() not in seen:
+            seen.add(ident.casefold())
+            result.append(ident)
+    return result
+
+
+# ========================= КАНАЛЫ =========================
+
+async def resolve_identifier(client_, ident):
+    for attempt in range(2):
+        try:
+            if ident.startswith("@"):
+                return await client_.get_entity(ident)
+            return await client_.get_entity(int(ident))
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ FloodWait при поиске {ident}: жду {wait} сек")
+            await asyncio.sleep(wait)
+            if attempt == 1:
+                raise
+
+
+async def ensure_joined(client_, entity, force=False):
+    if not AUTO_JOIN_CHANNELS:
+        return
+    if not force and not getattr(entity, "left", False):
+        return
+
+    title = getattr(entity, "title", None) or str(getattr(entity, "id", "?"))
+    try:
+        await client_(JoinChannelRequest(entity))
+        log(f"🔗 Вступил в канал: {title}")
+    except errors.UserAlreadyParticipantError:
+        pass
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при вступлении в {title}: жду {wait} сек")
+        await asyncio.sleep(wait)
+    except errors.RPCError as e:
+        log(f"⚠️ Не удалось вступить в {title}: {type(e).__name__}: {e}")
+
+
+async def register_entity(client_, entity):
+    peer_id = utils.get_peer_id(entity)
+    if peer_id in channels_by_peer:
+        return False
+
+    title = getattr(entity, "title", None) or str(peer_id)
+    username = getattr(entity, "username", None)
+    display = f"{title} (@{username})" if username else title
+
+    await ensure_joined(client_, entity)
+
+    channels_by_peer[peer_id] = entity
+    channel_titles[peer_id] = display
+    client_.add_event_handler(on_new_post, events.NewMessage(chats=entity))
+    log(f"📡 Наблюдаю: {display}")
+    return True
+
+
+async def load_channels(client_):
+    added = 0
+    for ident in read_channel_identifiers():
+        key = ident.casefold()
+        if key in known_identifiers:
+            continue
+        known_identifiers.add(key)
+
+        try:
+            entity = await resolve_identifier(client_, ident)
+        except errors.FloodWaitError as e:
+            known_identifiers.discard(key)
+            log(f"⏳ FloodWait при загрузке {ident}: {e.seconds} сек")
+            continue
+        except Exception as e:
+            log(f"⚠️ Не удалось найти {ident}: {type(e).__name__}: {e}")
+            continue
+
+        if not isinstance(entity, Channel) or not getattr(entity, "broadcast", False):
+            log(f"⚠️ {ident} — не broadcast-канал, пропускаю")
+            continue
+
+        if await register_entity(client_, entity):
+            added += 1
+    return added
+
+
+async def reload_channels_loop(client_):
+    while True:
+        await asyncio.sleep(RELOAD_INTERVAL)
+        try:
+            added = await load_channels(client_)
+            if added:
+                log(f"🔄 channels.txt перечитан, новых каналов: {added}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log(f"❌ Ошибка перечитывания channels.txt: {type(e).__name__}: {e}")
+
+
+# ========================= ФАКТЫ / УВЕДОМЛЕНИЯ =========================
+
+def build_post_link(channel, message):
+    username = getattr(channel, "username", None)
+    if username:
+        return f"https://t.me/{username}/{message.id}"
+    cid = getattr(channel, "id", None)
+    if cid:
+        return f"https://t.me/c/{cid}/{message.id}"
+    return "(ссылка недоступна)"
+
+
+async def try_get_profile_gift_count(client_, channel, message):
+    """Пробует узнать число подарков в профиле через GetUserStarGiftsRequest."""
+    if GetUserStarGiftsRequest is None:
+        return None
+
+    target = None
+    try:
+        from_id = getattr(message, "from_id", None)
+        if from_id is not None:
+            entity = await client_.get_entity(from_id)
+            if isinstance(entity, User):
+                target = entity
+    except Exception:
+        target = None
+
+    if target is None:
+        target = channel
+
+    try:
+        result = await client_(
+            GetUserStarGiftsRequest(user_id=target, offset="", limit=100)
+        )
+    except Exception as e:
+        log(f"⚠️ GetUserStarGiftsRequest не сработал: {type(e).__name__}: {e}")
+        return None
+
+    count = getattr(result, "count", None)
+    if isinstance(count, int):
+        return count
+
+    gifts = getattr(result, "gifts", None)
+    if gifts is None:
+        gifts = getattr(result, "star_gifts", None)
+    if gifts is not None:
+        try:
+            return len(gifts)
+        except Exception:
+            return None
+    return None
+
+
+async def notify_saved(client_, channel, message, title, reason, text):
+    link = build_post_link(channel, message)
+    body = (
+        "❓ Нужен точный ответ (тип В)\n"
+        f"Канал: {title}\n"
+        f"Ссылка на пост: {link}\n"
+        f"Причина: {reason}\n"
+        f"Текст поста: {make_snippet(text, 350)}"
+    )
+
+    for attempt in range(2):
+        try:
+            await client_.send_message("me", body, link_preview=False)
+            return True, link
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ FloodWait при уведомлении в Избранное: жду {wait} сек")
+            await asyncio.sleep(wait)
+            if attempt == 1:
+                break
+        except Exception as e:
+            log(f"⚠️ Не удалось отправить уведомление в Избранное: {type(e).__name__}: {e}")
+            break
+
+    return False, link
+
+
+# ========================= КОММЕНТАРИИ =========================
+
+async def resolve_discussion(client_, channel, message):
+    replies = getattr(message, "replies", None)
+    cid = getattr(replies, "channel_id", None) if replies is not None else None
+    if not cid:
+        return None
+
+    cached = discussion_cache.get(cid)
+    if cached is not None:
+        return cached
+
+    entity = None
+    try:
+        entity = await client_.get_entity(PeerChannel(cid))
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при получении чата комментариев: жду {wait} сек")
+        await asyncio.sleep(wait)
+        return None
+    except Exception:
+        entity = None
+
+    if entity is None:
+        try:
+            res = await client_(
+                GetDiscussionMessageRequest(peer=channel, msg_id=message.id)
+            )
+            chats = getattr(res, "chats", None) or []
+            for chat in chats:
+                if getattr(chat, "id", None) == cid:
+                    entity = chat
+                    break
+            if entity is None and chats:
+                entity = chats[0]
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ FloodWait при получении чата комментариев: жду {wait} сек")
+            await asyncio.sleep(wait)
+            return None
+        except Exception:
+            entity = None
+
+    if entity is not None:
+        discussion_cache[cid] = entity
+    return entity
+
+
+def get_paid_stars(*entities):
+    for entity in entities:
+        if entity is None:
+            continue
+        stars = getattr(entity, "send_paid_messages_stars", None)
+        if stars:
+            return stars
+    return None
+
+
+async def try_join_discussion(client_, discussion, title):
+    cid = getattr(discussion, "id", None)
+    if cid is not None and cid in joined_discussions:
+        return True
+
+    if getattr(discussion, "join_request", False) and getattr(discussion, "left", False):
+        log(f"⏭ Не вступить в чат комментариев {title}: вступление по заявке")
+        return False
+
+    label = getattr(discussion, "title", None) or str(cid)
+    try:
+        await client_(JoinChannelRequest(discussion))
+        if cid is not None:
+            joined_discussions.add(cid)
+        log(f"🔗 Вступил в чат комментариев: {label}")
+        return True
+    except errors.UserAlreadyParticipantError:
+        if cid is not None:
+            joined_discussions.add(cid)
+        return True
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при вступлении в чат комментариев: жду {wait} сек")
+        await asyncio.sleep(wait)
+        return False
+    except errors.RPCError as e:
+        log(f"⚠️ Не удалось вступить в чат комментариев {label}: {type(e).__name__}: {e}")
+        return False
+
+
+async def prepare_comment_target(client_, channel, message, title):
+    replies = getattr(message, "replies", None)
+    if replies is None or not getattr(replies, "channel_id", None):
+        return None, "нет комментариев"
+    if not getattr(replies, "comments", True):
+        return None, "комментарии отключены"
+
+    discussion = await resolve_discussion(client_, channel, message)
+    if discussion is None:
+        return None, "чат комментариев недоступен"
+
+    paid = get_paid_stars(channel, discussion)
+    if paid:
+        return None, "платные комменты"
+
+    did = getattr(discussion, "id", None)
+    if getattr(discussion, "left", False) and did not in joined_discussions:
+        joined = await try_join_discussion(client_, discussion, title)
+        if not joined:
+            return None, "не удалось вступить в чат комментариев"
+
+    return discussion, None
+
+
+async def send_comment(client_, channel, message, discussion, comment, title):
+    for attempt in range(2):
+        try:
+            sent = await client_.send_message(
+                channel,
+                comment,
+                comment_to=message.id,
+            )
+            return sent, None
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ FloodWait {e.seconds} сек — сплю {wait} сек ({title})")
+            await asyncio.sleep(wait)
+            if attempt == 0:
+                continue
+            return None, "FloodWait"
+        except errors.ChatWriteForbiddenError:
+            if attempt == 0 and AUTO_JOIN_DISCUSSION and discussion is not None:
+                joined = await try_join_discussion(client_, discussion, title)
+                if joined:
+                    continue
+            return None, "нельзя писать в чат комментариев"
+        except errors.MsgIdInvalidError:
+            return None, "пост удалён (MsgIdInvalid)"
+        except errors.RPCError as e:
+            err = str(e).upper()
+            if "PAYMENT" in err or "STARS" in err or "PAID" in err:
+                return None, "платные комменты"
+            if "CHAT_WRITE_FORBIDDEN" in err or "CHAT_ADMIN_REQUIRED" in err:
+                return None, "нельзя писать в чат комментариев"
+            if "MSG_ID_INVALID" in err:
+                return None, "пост удалён (MsgIdInvalid)"
+            return None, f"ошибка {type(e).__name__}: {e}"
+        except Exception as e:
+            return None, f"ошибка {type(e).__name__}: {e}"
+
+    return None, "не удалось отправить"
+
+
+# ========================= ОБРАБОТКА ПОСТА =========================
+
+async def handle_post(event):
+    try:
+        await _handle_post(event)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log(f"❌ Ошибка обработки поста: {type(e).__name__}: {e}")
+
+
+async def _handle_post(event):
+    message = event.message
+    chat_id = event.chat_id
+
+    if not getattr(message, "post", False):
+        return
+
+    channel = channels_by_peer.get(chat_id)
+    if channel is None:
+        return
+
+    title = channel_titles.get(chat_id, str(chat_id))
+    text = message.message or ""
+    snippet = make_snippet(text)
+
+    if is_seen(chat_id, message.id):
+        return
+    mark_seen(chat_id, message.id)
+
+    if not text.strip():
+        if LOG_ALL_POSTS:
+            log(f"⏭ [—] {title} | пропуск: нет текста | {snippet}")
+        return
+
+    norm = normalize_text(text)
+
+    stop_match = STOP_RE.search(norm)
+    if stop_match:
+        if LOG_ALL_POSTS:
+            log(
+                f"⏭ [—] {title} | пропуск: стоп-слово "
+                f"«{stop_match.group(0)}» | {snippet}"
+            )
+        return
+
+    if not TRIGGER_RE.search(norm):
+        if LOG_ALL_POSTS:
+            log(f"⏭ [—] {title} | пропуск: нет триггера | {snippet}")
+        return
+
+    task_type = classify_post(norm)
+    comment = None
+
+    # Тип В: нельзя выдумывать факт
+    if task_type == "В":
+        if GIFT_WORD_RE.search(norm):
+            count = await try_get_profile_gift_count(client, channel, message)
+            if count is not None:
+                comment = f"У меня в профиле {count} {plural_ru(count)}"
+            else:
+                reason = (
+                    "GetUserStarGiftsRequest недоступен в текущей версии Telethon "
+                    "или не дал точного количества подарков"
+                )
+                ok, link = await notify_saved(
+                    client, channel, message, title, reason, text
+                )
+                lag = post_lag_seconds(message)
+                if ok:
+                    log(
+                        f"📩 [Тип В] {title} | уведомление в Избранное | "
+                        f"ссылка: {link} | от поста: {lag:.2f} сек | {snippet}"
+                    )
+                else:
+                    log(f"❌ [Тип В] {title} | не удалось уведомить в Избранном | {snippet}")
+                return
+        else:
+            reason = "точный факт из профиля нельзя проверить автоматически"
+            ok, link = await notify_saved(
+                client, channel, message, title, reason, text
+            )
+            lag = post_lag_seconds(message)
+            if ok:
+                log(
+                    f"📩 [Тип В] {title} | уведомление в Избранное | "
+                    f"ссылка: {link} | от поста: {lag:.2f} сек | {snippet}"
+                )
+            else:
+                log(f"❌ [Тип В] {title} | не удалось уведомить в Избранном | {snippet}")
+            return
+
+    ai_task = None
+    if task_type == "Б":
+        ai_task = asyncio.create_task(generate_ai_reply(text))
+
+    try:
+        discussion, reason = await prepare_comment_target(
+            client, channel, message, title
+        )
+        if discussion is None:
+            if ai_task is not None:
+                ai_task.cancel()
+            log(f"⏭ [Тип {task_type}] {title} | пропуск: {reason} | {snippet}")
+            return
+
+        if task_type == "А":
+            await asyncio.sleep(random.uniform(TYPE_A_MIN_DELAY, TYPE_A_MAX_DELAY))
+            comment = random.choice(TYPE_A_COMMENTS)
+        elif task_type == "Б":
+            comment = await ai_task
+            ai_task = None
+            if not comment:
+                log(f"⏭ [Тип Б] {title} | пропуск: AI не дал ответ | {snippet}")
+                return
+
+        if not comment:
+            log(f"⏭ [Тип {task_type}] {title} | пропуск: пустой ответ | {snippet}")
+            return
+
+        sent, err = await send_comment(
+            client, channel, message, discussion, comment, title
+        )
+        lag = post_lag_seconds(message)
+
+        if sent is not None:
+            log(
+                f"✅ [Тип {task_type}] {title} | комментарий: {comment} | "
+                f"от поста до отправки: {lag:.2f} сек"
+            )
+        else:
+            log(f"⏭ [Тип {task_type}] {title} | пропуск: {err} | {snippet}")
+    finally:
+        if ai_task is not None and not ai_task.done():
+            ai_task.cancel()
+
+
+def on_new_post(event):
+    """Синхронный обработчик: сразу создаёт задачу, чтобы не блокировать другие посты."""
+    message = event.message
+    if not getattr(message, "post", False):
+        return
+    if event.chat_id not in channels_by_peer:
+        return
+
+    task = asyncio.create_task(handle_post(event))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+
+# ========================= ЗАПУСК =========================
+
+async def main():
+    global client, ai_client, ai_semaphore
+
+    if API_ID == 0 or not API_HASH or "PUT_YOUR" in API_HASH:
+        log(
+            "❌ Не заданы API_ID/API_HASH. Укажите их в переменных окружения "
+            "или в начале скрипта."
+        )
+        return 2
+
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", API_HASH):
+        log(
+            "❌ API_HASH должен быть 32-символьной hex-строкой. "
+            f"Сейчас длина {len(API_HASH)} символов — проверьте значение."
+        )
+        return 2
+
+    if not TELEGRAM_SESSION and os.getenv("GITHUB_ACTIONS"):
+        log(
+            "❌ В GitHub Actions не задан секрет TELEGRAM_SESSION. "
+            "Нужна строка StringSession от уже авторизованного аккаунта."
+        )
+        return 2
+
+    ensure_channels_file()
+
+    if genai is not None and GEMINI_API_KEY and "PUT_YOUR" not in GEMINI_API_KEY:
+        try:
+            ai_client = genai.Client(api_key=GEMINI_API_KEY)
+            ai_semaphore = asyncio.Semaphore(AI_MAX_CONCURRENT)
+            log(f"🤖 AI подключён: {AI_MODEL}")
+        except Exception as e:
+            log(f"⚠️ Не удалось инициализировать Gemini: {type(e).__name__}: {e}")
+            ai_client = None
+            ai_semaphore = None
+    else:
+        log(
+            "⚠️ GEMINI_API_KEY не указан или google-genai не установлен — "
+            "посты типа Б будут пропускаться."
+        )
+
+    session = StringSession(TELEGRAM_SESSION) if TELEGRAM_SESSION else str(BASE_DIR / SESSION_NAME)
+    client = TelegramClient(
+        session,
+        API_ID,
+        API_HASH,
+        flood_sleep_threshold=0,
+        auto_reconnect=True,
+    )
+
+    try:
+        await client.start()
+    except Exception as e:
+        log(f"❌ Не удалось авторизоваться: {type(e).__name__}: {e}")
+        return 2
+
+    me = await client.get_me()
+    log(
+        f"✅ Авторизация: {getattr(me, 'first_name', '')} "
+        f"(@{getattr(me, 'username', None) or 'без_username'})"
+    )
+    log(f"📄 Файл каналов: {CHANNELS_FILE}")
+
+    loaded = await load_channels(client)
+    log(f"📡 Загружено каналов из файла: {loaded}")
+
+    if not channels_by_peer:
+        log(
+            "⚠️ Нет каналов для мониторинга. Добавьте @username или ID в channels.txt — "
+            "я перечитаю файл автоматически."
+        )
+
+    reload_task = asyncio.create_task(reload_channels_loop(client))
+    try:
+        await client.run_until_disconnected()
+    finally:
+        reload_task.cancel()
+        try:
+            await reload_task
+        except asyncio.CancelledError:
+            pass
+
+        for task in list(background_tasks):
+            task.cancel()
+        if background_tasks:
+            await asyncio.gather(*list(background_tasks), return_exceptions=True)
+
+        await client.disconnect()
+        db.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(asyncio.run(main()))
+    except KeyboardInterrupt:
+        print("\nОстановлено пользователем.")

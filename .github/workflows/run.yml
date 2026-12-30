@@ -1,0 +1,48 @@
+name: giveaway-sniper
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: giveaway-sniper
+  cancel-in-progress: false
+
+jobs:
+  sniper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --upgrade -r requirements.txt
+
+      - name: Run with auto-restart
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
+          AI_MODEL: gemini-2.5-flash
+          PYTHONUNBUFFERED: "1"
+        run: |
+          while true; do
+            python giveaway_sniper.py
+            code=$?
+            if [ "$code" -eq 2 ]; then
+              echo "Ошибка конфигурации/сессии — перезапуск не нужен."
+              exit 1
+            fi
+            echo "Скрипт завершился с кодом $code. Перезапуск через 5 секунд..."
+            sleep 5
+          done
