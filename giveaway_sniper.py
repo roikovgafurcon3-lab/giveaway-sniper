@@ -22,10 +22,17 @@ from pathlib import Path
 
 from telethon import TelegramClient, errors, events, utils
 from telethon.sessions import StringSession
-from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.account import UpdateNotifySettingsRequest
+from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
-from telethon.tl.types import Channel, PeerChannel, User
+from telethon.tl.types import (
+    Channel,
+    InputNotifyPeer,
+    InputPeerNotifySettings,
+    PeerChannel,
+    User,
+)
 
 try:
     from google import genai
@@ -68,6 +75,9 @@ RELOAD_INTERVAL = 60
 AUTO_JOIN_CHANNELS = True
 AUTO_JOIN_DISCUSSION = True
 ARCHIVE_JOINED_CHANNELS = os.getenv("ARCHIVE_JOINED_CHANNELS", "1") not in ("0", "false", "False")
+MUTE_JOINED_CHANNELS = os.getenv("MUTE_JOINED_CHANNELS", "1") not in ("0", "false", "False")
+CLEANUP_INACTIVE_CHANNELS = os.getenv("CLEANUP_INACTIVE_CHANNELS", "1") not in ("0", "false", "False")
+CHANNEL_MAX_INACTIVE_DAYS = int(os.getenv("CHANNEL_MAX_INACTIVE_DAYS", "30"))
 LOG_ALL_POSTS = os.getenv("LOG_ALL_POSTS", "0") in ("1", "true", "True")
 
 # Поиск каналов тиктокеров и раздач через TGStat API (нужен TGSTAT_API_TOKEN)
@@ -509,6 +519,97 @@ async def archive_dialog(client_, entity, title):
         log(f"⚠️ Не удалось архивировать {title}: {type(e).__name__}: {e}")
 
 
+async def mute_dialog(client_, entity, title):
+    if not MUTE_JOINED_CHANNELS:
+        return
+    try:
+        peer = await client_.get_input_entity(entity)
+        await client_(
+            UpdateNotifySettingsRequest(
+                peer=InputNotifyPeer(peer),
+                settings=InputPeerNotifySettings(
+                    show_previews=False,
+                    mute_until=datetime.now(timezone.utc) + timedelta(days=3650),
+                ),
+            )
+        )
+        log(f"🔕 Уведомления выключены: {title}")
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при отключении уведомлений {title}: жду {wait} сек")
+        await asyncio.sleep(wait)
+    except Exception as e:
+        log(f"⚠️ Не удалось выключить уведомления {title}: {type(e).__name__}: {e}")
+
+
+def remove_channel_identifiers(identifiers):
+    keys = {x.casefold() for x in identifiers if x}
+    if not keys or not CHANNELS_FILE.exists():
+        return
+    lines = CHANNELS_FILE.read_text(encoding="utf-8").splitlines()
+    kept = []
+    for line in lines:
+        ident = normalize_identifier(line)
+        if ident and ident.casefold() in keys:
+            continue
+        kept.append(line)
+    CHANNELS_FILE.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
+async def get_channel_activity(client_, entity, label):
+    """Возвращает (True/False/None, дата последнего поста). None — не удалось проверить."""
+    try:
+        msgs = await client_.get_messages(entity, limit=1)
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при проверке активности {label}: жду {wait} сек")
+        await asyncio.sleep(wait)
+        return None, None
+    except Exception as e:
+        log(f"⚠️ Не удалось проверить активность {label}: {type(e).__name__}: {e}")
+        return None, None
+
+    if not msgs:
+        return False, None
+    last_date = getattr(msgs[0], "date", None)
+    if last_date is None:
+        return False, None
+    try:
+        if last_date.tzinfo is None:
+            last_date = last_date.replace(tzinfo=timezone.utc)
+        age_days = (datetime.now(timezone.utc) - last_date).total_seconds() / 86400
+    except Exception:
+        return None, None
+    return age_days <= CHANNEL_MAX_INACTIVE_DAYS, last_date
+
+
+async def is_channel_active_for_join(client_, entity, label):
+    active, last_date = await get_channel_activity(client_, entity, label)
+    if active is True:
+        return True
+    if active is False:
+        when = last_date.strftime("%Y-%m-%d") if last_date else "нет постов"
+        log(f"⏭ Неактивный канал {label}: последний пост {when}")
+    else:
+        log(f"⚠️ Активность {label} не проверена — не подписываюсь")
+    return False
+
+
+async def leave_channel(client_, entity, label):
+    try:
+        await client_(LeaveChannelRequest(entity))
+        log(f"🚪 Отписался от неактивного канала: {label}")
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при отписке от {label}: жду {wait} сек")
+        await asyncio.sleep(wait)
+    except errors.RPCError as e:
+        if "USER_NOT_PARTICIPANT" not in str(e).upper():
+            log(f"⚠️ Не удалось отписаться от {label}: {type(e).__name__}: {e}")
+    except Exception as e:
+        log(f"⚠️ Не удалось отписаться от {label}: {type(e).__name__}: {e}")
+
+
 async def ensure_joined(client_, entity, force=False):
     if not AUTO_JOIN_CHANNELS:
         return
@@ -529,8 +630,6 @@ async def ensure_joined(client_, entity, force=False):
         log(f"⚠️ Не удалось вступить в {title}: {type(e).__name__}: {e}")
         return
 
-    await archive_dialog(client_, entity, title)
-
 
 async def register_entity(client_, entity, force_join=False):
     peer_id = utils.get_peer_id(entity)
@@ -542,6 +641,8 @@ async def register_entity(client_, entity, force_join=False):
     display = f"{title} (@{username})" if username else title
 
     await ensure_joined(client_, entity, force=force_join)
+    await archive_dialog(client_, entity, title)
+    await mute_dialog(client_, entity, title)
 
     channels_by_peer[peer_id] = entity
     channel_titles[peer_id] = display
@@ -571,6 +672,15 @@ async def load_channels(client_):
         if not isinstance(entity, Channel) or not getattr(entity, "broadcast", False):
             log(f"⚠️ {ident} — не broadcast-канал, пропускаю")
             continue
+
+        if CLEANUP_INACTIVE_CHANNELS:
+            active, last_date = await get_channel_activity(client_, entity, ident)
+            if active is False:
+                when = last_date.strftime("%Y-%m-%d") if last_date else "нет постов"
+                log(f"🧹 Убираю неактивный канал {ident}: последний пост {when}")
+                await leave_channel(client_, entity, ident)
+                remove_channel_identifiers([ident])
+                continue
 
         if await register_entity(client_, entity):
             added += 1
@@ -646,6 +756,8 @@ async def discover_tgstat_channels(client_, limit):
                 continue
             if getattr(entity, "megagroup", False) or getattr(entity, "scam", False) or getattr(entity, "fake", False):
                 continue
+            if not await is_channel_active_for_join(client_, entity, f"@{username}"):
+                continue
             if await register_entity(client_, entity, force_join=True):
                 append_channel(ident)
                 added += 1
@@ -685,6 +797,8 @@ async def discover_telegram_channels(client_, limit):
                 continue
             known_identifiers.add(key)
             title = getattr(chat, "title", None) or username
+            if not await is_channel_active_for_join(client_, chat, f"@{username}"):
+                continue
             if await register_entity(client_, chat, force_join=True):
                 append_channel(ident)
                 added += 1
