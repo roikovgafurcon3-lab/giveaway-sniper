@@ -57,6 +57,6 @@ jobs:
           date -u +%FT%TZ > .heartbeat
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .heartbeat channels.txt
+          git add .heartbeat channels.txt case_state.json
           git diff --cached --quiet || git commit -m "heartbeat: $(date -u +%FT%TZ)"
           git push || true

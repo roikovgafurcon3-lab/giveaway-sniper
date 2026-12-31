@@ -1,0 +1,24 @@
+# Боты с ежедневными бесплатными кейсами (по одному в строке)
+# Открываются только бесплатные кнопки; платёжные кнопки игнорируются.
+StonksGiftBot
+epic_gift_bot
+TheCardHouse_bot
+MoonCrashRobot
+Mortis_game_bot
+virus_play_bot
+tiger_case_bot
+gocraft_app
+luckygift_app
+GorillaCaseBot
+rubup
+portals
+randomalbot
+ChanceAppBot
+WheelGamesbot
+rollsgame_bot
+pawn_bot
+yakludkabot
+GiftBoostapp_bot
+luckyfrogbot
+mrkt
+rakeup_gift_bot

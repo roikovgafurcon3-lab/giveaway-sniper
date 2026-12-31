@@ -17,7 +17,7 @@ import sqlite3
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from telethon import TelegramClient, errors, events, utils
@@ -60,6 +60,8 @@ MAX_AI_CHARS = 350
 SESSION_NAME = os.getenv("SESSION_NAME", "giveaway_sniper")
 BASE_DIR = Path(__file__).resolve().parent
 CHANNELS_FILE = BASE_DIR / "channels.txt"
+CASE_BOTS_FILE = BASE_DIR / "case_bots.txt"
+CASE_STATE_FILE = BASE_DIR / "case_state.json"
 DB_FILE = BASE_DIR / "seen.db"
 
 RELOAD_INTERVAL = 60
@@ -101,6 +103,33 @@ TYPE_A_COMMENTS = [
     "Я тут, можно мне?",
     "Мне пожалуйста",
 ]
+
+# Ежедневные бесплатные кейсы в ботах
+CASES_ENABLED = os.getenv("CASES_ENABLED", "1") not in ("0", "false", "False")
+CASES_START_HOUR = int(os.getenv("CASES_START_HOUR", "6"))   # по Москве
+CASES_LOOP_INTERVAL = int(os.getenv("CASES_LOOP_INTERVAL", "3600"))
+CASES_WAIT_AFTER_START = float(os.getenv("CASES_WAIT_AFTER_START", "3"))
+CASES_WAIT_AFTER_CLICK = float(os.getenv("CASES_WAIT_AFTER_CLICK", "2.5"))
+CASES_MAX_CLICKS = int(os.getenv("CASES_MAX_CLICKS", "3"))
+MOSCOW_TZ = timezone(timedelta(hours=3))
+
+CASE_FREE_BUTTON_RE = re.compile(
+    r"(бесплат\w*|free|ежеднев\w*|daily|открыть\s+кейс|open\s+case|"
+    r"забрать|получить\s+кейс|открыть\s+бесплат|free\s+case|кейс\s+бесплат)",
+    re.IGNORECASE,
+)
+CASE_BLOCK_BUTTON_RE = re.compile(
+    r"(купить|buy|пополн|депозит|deposit|оплат|pay|stars|звезд|ton|gram|"
+    r"ставк|bet|приглас|invite|реферал|referral)",
+    re.IGNORECASE,
+)
+CASE_RESULT_RE = re.compile(
+    r"(выпал\w*|выиграл\w*|выигрыш\w*|поздравля\w*|получил\w*|получен\w*|"
+    r"вам достал\w*|ваш приз|твой приз|you (?:won|got|received)|congrat\w*|"
+    r"minted|t\.me/nft/|(?:nft|нфт)[^\n]{0,40}(?:получ|выпал|ваш|твой|mint)|"
+    r"подар\w*[^\n]{0,30}(?:выпал|получ))",
+    re.IGNORECASE,
+)
 
 # ========================= ФИЛЬТР =========================
 
@@ -231,6 +260,10 @@ known_identifiers = set()
 discussion_cache = {}
 joined_discussions = set()
 background_tasks = set()
+case_bot_entities = {}
+case_bots_registered = set()
+case_notified_messages = set()
+case_baselines = {}
 
 # ========================= БАЗА / ЛОГИ =========================
 
@@ -760,6 +793,245 @@ async def notify_saved(client_, channel, message, title, reason, text):
     return False, link
 
 
+# ========================= БЕСПЛАТНЫЕ КЕЙСЫ В БОТАХ =========================
+
+def moscow_day():
+    return datetime.now(MOSCOW_TZ).date().isoformat()
+
+
+def read_case_bots():
+    if not CASE_BOTS_FILE.exists():
+        return []
+    result = []
+    seen = set()
+    for line in CASE_BOTS_FILE.read_text(encoding="utf-8").splitlines():
+        s = line.split("#", 1)[0].strip().lstrip("@")
+        if not s:
+            continue
+        key = s.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(s)
+    return result
+
+
+def load_case_state():
+    try:
+        if not CASE_STATE_FILE.exists():
+            return {}
+        data = json.loads(CASE_STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_case_state(state):
+    try:
+        CASE_STATE_FILE.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log(f"⚠️ [Кейсы] не удалось сохранить состояние: {type(e).__name__}: {e}")
+
+
+async def notify_case_result(client_, username, text, message_id=None):
+    key = (username.casefold(), message_id)
+    if message_id is not None and key in case_notified_messages:
+        return
+    if message_id is not None:
+        case_notified_messages.add(key)
+    body = (
+        "🎁 Возможный дроп в кейсе!\n"
+        f"Бот: @{username}\n"
+        f"Ссылка: https://t.me/{username}\n\n"
+        f"Сообщение бота:\n{(text or '(без текста)')[:900]}"
+    )
+    try:
+        await client_.send_message("me", body, link_preview=False)
+        log(f"📩 [Кейсы] @{username}: результат отправлен в Избранное")
+    except Exception as e:
+        log(f"⚠️ [Кейсы] @{username}: не удалось отправить в Избранное: {type(e).__name__}: {e}")
+
+
+async def on_case_bot_message(event):
+    try:
+        if event.out:
+            return
+        msg = event.message
+        text = msg.message or ""
+        if not text or not CASE_RESULT_RE.search(text):
+            return
+        username = None
+        for peer_id, (uname, ent) in case_bot_entities.items():
+            if peer_id == event.chat_id:
+                username = uname
+                break
+        if username is None:
+            chat = getattr(event, "chat", None)
+            username = getattr(chat, "username", None) or str(event.chat_id)
+        await notify_case_result(client, username, text, msg.id)
+    except Exception as e:
+        log(f"⚠️ [Кейсы] ошибка обработчика сообщения бота: {type(e).__name__}: {e}")
+
+
+async def ensure_case_bot_handler(client_, username, entity):
+    peer_id = utils.get_peer_id(entity)
+    case_bot_entities[peer_id] = (username, entity)
+    if peer_id in case_bots_registered:
+        return
+    case_bots_registered.add(peer_id)
+    client_.add_event_handler(on_case_bot_message, events.NewMessage(chats=entity))
+
+
+def iter_callback_buttons(msg):
+    for row in (getattr(msg, "buttons", None) or []):
+        for btn in row:
+            text = getattr(btn, "text", None) or ""
+            if not text:
+                continue
+            # Нажимаем только callback-кнопки, а не URL/WebApp
+            if getattr(btn, "data", None) is None:
+                continue
+            yield text
+
+
+async def scan_case_messages(client_, username, entity):
+    try:
+        msgs = await client_.get_messages(entity, limit=8)
+    except Exception:
+        return
+    baseline = case_baselines.get(username, 0)
+    for msg in msgs or []:
+        if (msg.id or 0) <= baseline:
+            continue
+        text = msg.message or ""
+        if text and CASE_RESULT_RE.search(text):
+            await notify_case_result(client_, username, text, msg.id)
+
+
+async def click_case_buttons(client_, username, entity):
+    clicked = 0
+    for _ in range(CASES_MAX_CLICKS):
+        await scan_case_messages(client_, username, entity)
+        try:
+            msgs = await client_.get_messages(entity, limit=8)
+        except Exception:
+            break
+        target_msg = None
+        target_text = None
+        for msg in (msgs or []):
+            for btn_text in iter_callback_buttons(msg):
+                low = btn_text.lower()
+                if CASE_BLOCK_BUTTON_RE.search(low):
+                    continue
+                if CASE_FREE_BUTTON_RE.search(low):
+                    target_msg = msg
+                    target_text = btn_text
+                    break
+            if target_msg is not None:
+                break
+        if target_msg is None:
+            break
+        try:
+            await target_msg.click(text=target_text)
+            clicked += 1
+            log(f"🎰 [Кейсы] @{username}: нажал «{target_text}»")
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ [Кейсы] FloodWait при клике: жду {wait} сек")
+            await asyncio.sleep(wait)
+            break
+        except Exception as e:
+            log(f"⚠️ [Кейсы] @{username}: кнопка «{target_text}» не нажалась: {type(e).__name__}: {e}")
+            break
+        await asyncio.sleep(CASES_WAIT_AFTER_CLICK)
+    await scan_case_messages(client_, username, entity)
+    return clicked
+
+
+async def run_daily_cases(client_):
+    if not CASES_ENABLED:
+        return
+    bots = read_case_bots()
+    if not bots:
+        log("⚠️ [Кейсы] case_bots.txt пуст — нечего открывать")
+        return
+    now = datetime.now(MOSCOW_TZ)
+    if now.hour < CASES_START_HOUR:
+        log(f"⏰ [Кейсы] жду {CASES_START_HOUR}:00 по Москве")
+        return
+    day = now.date().isoformat()
+    state = load_case_state()
+    ran = 0
+    for username in bots:
+        if state.get(username) == day:
+            continue
+        try:
+            entity = await resolve_identifier(client_, "@" + username)
+        except Exception as e:
+            log(f"⚠️ [Кейсы] @{username}: не найден ({type(e).__name__}: {e})")
+            state[username] = day
+            save_case_state(state)
+            continue
+        if not isinstance(entity, User) or not getattr(entity, "bot", False):
+            log(f"⚠️ [Кейсы] @{username}: это не бот, пропускаю")
+            state[username] = day
+            save_case_state(state)
+            continue
+        if getattr(entity, "scam", False) or getattr(entity, "fake", False):
+            log(f"⚠️ [Кейсы] @{username}: помечен как scam/fake, пропускаю")
+            state[username] = day
+            save_case_state(state)
+            continue
+
+        await ensure_case_bot_handler(client_, username, entity)
+        baseline = 0
+        try:
+            hist = await client_.get_messages(entity, limit=1)
+            if hist:
+                baseline = hist[0].id or 0
+        except Exception:
+            baseline = 0
+        case_baselines[username] = baseline
+        try:
+            await client_.send_message(entity, "/start")
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ [Кейсы] FloodWait при /start @{username}: жду {wait} сек")
+            await asyncio.sleep(wait)
+            continue
+        except Exception as e:
+            log(f"⚠️ [Кейсы] @{username}: не удалось отправить /start: {type(e).__name__}: {e}")
+            state[username] = day
+            save_case_state(state)
+            continue
+
+        await asyncio.sleep(CASES_WAIT_AFTER_START)
+        clicked = await click_case_buttons(client_, username, entity)
+        state[username] = day
+        save_case_state(state)
+        ran += 1
+        log(f"🎰 [Кейсы] @{username}: обработан, нажато кнопок: {clicked}")
+        await asyncio.sleep(random.uniform(1.5, 3.0))
+
+    if ran:
+        log(f"🎰 [Кейсы] за сегодня обработано ботов: {ran}")
+
+
+async def cases_loop(client_):
+    if not CASES_ENABLED:
+        return
+    while True:
+        try:
+            await run_daily_cases(client_)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log(f"❌ [Кейсы] ошибка: {type(e).__name__}: {e}")
+        await asyncio.sleep(CASES_LOOP_INTERVAL)
+
+
 # ========================= КОММЕНТАРИИ =========================
 
 async def resolve_discussion(client_, channel, message):
@@ -1139,14 +1411,17 @@ async def main():
         )
 
     reload_task = asyncio.create_task(reload_channels_loop(client))
+    cases_task = asyncio.create_task(cases_loop(client))
     try:
         await client.run_until_disconnected()
     finally:
         reload_task.cancel()
-        try:
-            await reload_task
-        except asyncio.CancelledError:
-            pass
+        cases_task.cancel()
+        for task in (reload_task, cases_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
         for task in list(background_tasks):
             task.cancel()
