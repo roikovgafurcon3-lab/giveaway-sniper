@@ -82,3 +82,9 @@ with TelegramClient(StringSession(), 36784848, "ВАШ_ПОЛНЫЙ_API_HASH") a
 - `/status` — статус.
 
 Отчёт также сохраняется в `cases_report.txt`, а уведомления о дропах — в «Избранное».
+
+## Открытие Mini Apps через Playwright
+
+Скрипт получает URL мини-аппа через MTProto `messages.requestWebView` / `requestSimpleWebView` (используется текущая сессия Telethon, отдельный вход в Telegram Web не нужен), затем открывает URL в headless Chromium через Playwright, ищет кнопки «бесплатно / free / открыть кейс» и нажимает. Если что-то выпало — текст и скриншот отправляются в «Избранное» и попадают в отчёт.
+
+Установка браузера на сервере/в workflow: `python -m playwright install --with-deps chromium`.

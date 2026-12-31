@@ -25,7 +25,11 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
-from telethon.tl.functions.messages import GetDiscussionMessageRequest
+from telethon.tl.functions.messages import (
+    GetDiscussionMessageRequest,
+    RequestSimpleWebViewRequest,
+    RequestWebViewRequest,
+)
 from telethon.tl.types import (
     Channel,
     InputNotifyPeer,
@@ -45,6 +49,11 @@ try:
     from telethon.tl.functions.payments import GetUserStarGiftsRequest
 except ImportError:
     GetUserStarGiftsRequest = None
+
+try:
+    from playwright.async_api import async_playwright
+except ImportError:
+    async_playwright = None
 
 # ========================= НАСТРОЙКИ =========================
 
@@ -161,6 +170,9 @@ CASES_WAIT_AFTER_START = float(os.getenv("CASES_WAIT_AFTER_START", "3"))
 CASES_WAIT_AFTER_CLICK = float(os.getenv("CASES_WAIT_AFTER_CLICK", "2.5"))
 CASES_MAX_CLICKS = int(os.getenv("CASES_MAX_CLICKS", "3"))
 MOSCOW_TZ = timezone(timedelta(hours=3))
+PLAYWRIGHT_ENABLED = os.getenv("PLAYWRIGHT_ENABLED", "1") not in ("0", "false", "False")
+WEBAPP_MAX_CLICKS = int(os.getenv("WEBAPP_MAX_CLICKS", "3"))
+WEBAPP_WAIT_AFTER_CLICK = float(os.getenv("WEBAPP_WAIT_AFTER_CLICK", "2.5"))
 
 CASE_FREE_BUTTON_RE = re.compile(
     r"(бесплат\w*|free|ежеднев\w*|daily|открыть\s+кейс|open\s+case|"
@@ -1332,6 +1344,169 @@ async def click_case_buttons(client_, username, entity):
     return clicked
 
 
+def extract_webapp_buttons(msg):
+    out = []
+    for row in (getattr(msg, "buttons", None) or []):
+        for btn in row:
+            raw = getattr(btn, "button", None)
+            cls = type(raw).__name__.lower() if raw is not None else ""
+            url = getattr(raw, "url", None) or getattr(btn, "url", None)
+            if url and ("webview" in cls or "webapp" in cls):
+                out.append((url, "simple" in cls))
+    return out
+
+
+async def find_webapp_button(client_, entity):
+    try:
+        msgs = await client_.get_messages(entity, limit=10)
+    except Exception:
+        return None
+    for msg in msgs or []:
+        buttons = extract_webapp_buttons(msg)
+        if buttons:
+            return buttons[0]
+    return None
+
+
+async def click_webapp_free_button(page):
+    js = r'''
+    () => {
+      const free = /(бесплат|free|ежеднев|daily|открыть|open|кейс|case|забрать|получить|claim)/i;
+      const block = /(купить|buy|пополн|депозит|deposit|оплат|pay|stars|звезд|ton|gram|ставк|bet|приглас|invite|реферал|referral)/i;
+      const els = Array.from(document.querySelectorAll('button, a, [role="button"], [onclick], [class*="btn"], [class*="button"]'));
+      for (const el of els) {
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || el.disabled) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) continue;
+        const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+        if (!t || t.length > 80) continue;
+        if (block.test(t)) continue;
+        if (!free.test(t)) continue;
+        el.click();
+        return t;
+      }
+      return '';
+    }
+    '''
+    try:
+        clicked_text = await page.evaluate(js)
+    except Exception:
+        return False
+    if clicked_text:
+        log(f"🖱 [Кейсы WebApp]: нажал «{clicked_text[:60]}»")
+        return True
+    return False
+
+
+async def notify_webapp_result(client_, username, text, screenshot_path):
+    key = (username.casefold(), f"webapp-{moscow_day()}")
+    if key in case_notified_messages:
+        return
+    case_notified_messages.add(key)
+    append_case_report(username, text)
+    body = (
+        "🎁 [WebApp] Возможный дроп в кейсе!\n"
+        f"Бот: @{username}\n"
+        f"Ссылка: https://t.me/{username}\n\n"
+        f"Текст мини-аппа:\n{(text or '(нет текста)')[:900]}"
+    )
+    try:
+        await client_.send_file("me", screenshot_path, caption=body[:1000])
+        log(f"📩 [Кейсы WebApp] @{username}: результат со скриншотом отправлен в Избранное")
+    except Exception as e:
+        log(f"⚠️ [Кейсы WebApp] @{username}: send_file не сработал: {type(e).__name__}: {e}")
+        try:
+            await client_.send_message("me", body, link_preview=False)
+            log(f"📩 [Кейсы WebApp] @{username}: результат отправлен в Избранное")
+        except Exception as e2:
+            log(f"⚠️ [Кейсы WebApp] @{username}: не удалось уведомить: {type(e2).__name__}: {e2}")
+    try:
+        os.remove(screenshot_path)
+    except Exception:
+        pass
+
+
+async def open_case_in_webapp(client_, username, bot_entity, button_url, is_simple):
+    if not PLAYWRIGHT_ENABLED or async_playwright is None:
+        log(f"⚠️ [Кейсы WebApp] @{username}: Playwright не установлен — пропускаю")
+        return
+    try:
+        if is_simple:
+            res = await client_(
+                RequestSimpleWebViewRequest(bot=bot_entity, platform="android", url=button_url)
+            )
+        else:
+            res = await client_(
+                RequestWebViewRequest(
+                    peer=bot_entity, bot=bot_entity, platform="android", url=button_url
+                )
+            )
+        web_url = getattr(res, "url", None)
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ [Кейсы WebApp] FloodWait при requestWebView: жду {wait} сек")
+        await asyncio.sleep(wait)
+        return
+    except Exception as e:
+        log(f"⚠️ [Кейсы WebApp] @{username}: requestWebView не сработал: {type(e).__name__}: {e}")
+        return
+    if not web_url:
+        log(f"⚠️ [Кейсы WebApp] @{username}: пустой URL мини-аппа")
+        return
+
+    log(f"🌐 [Кейсы WebApp] @{username}: открываю мини-апп через Playwright")
+    screenshot_path = str(BASE_DIR / f"case_{username}.png")
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            context = await browser.new_context(
+                viewport={"width": 390, "height": 844},
+                locale="ru-RU",
+                user_agent=(
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Mobile Safari/537.36"
+                ),
+            )
+            page = await context.new_page()
+            await page.goto(web_url, wait_until="domcontentloaded", timeout=45000)
+            await page.wait_for_timeout(3000)
+
+            clicked = 0
+            for _ in range(WEBAPP_MAX_CLICKS):
+                if await click_webapp_free_button(page):
+                    clicked += 1
+                    await page.wait_for_timeout(int(WEBAPP_WAIT_AFTER_CLICK * 1000))
+                else:
+                    break
+            await page.wait_for_timeout(2500)
+            try:
+                page_text = await page.inner_text("body")
+            except Exception:
+                page_text = ""
+            await page.screenshot(path=screenshot_path, full_page=False)
+            await browser.close()
+
+        if clicked > 0 or CASE_RESULT_RE.search(page_text or ""):
+            await notify_webapp_result(client_, username, page_text, screenshot_path)
+        else:
+            log(f"🌐 [Кейсы WebApp] @{username}: мини-апп открыт, бесплатная кнопка не найдена")
+            try:
+                os.remove(screenshot_path)
+            except Exception:
+                pass
+    except Exception as e:
+        log(f"⚠️ [Кейсы WebApp] @{username}: ошибка Playwright: {type(e).__name__}: {e}")
+        try:
+            os.remove(screenshot_path)
+        except Exception:
+            pass
+
+
 async def mute_case_bots_from_dialogs(client_):
     bots = {b.casefold() for b in read_case_bots()}
     if not bots:
@@ -1417,6 +1592,13 @@ async def run_daily_cases(client_):
 
         await asyncio.sleep(CASES_WAIT_AFTER_START)
         clicked = await click_case_buttons(client_, username, entity)
+        if clicked == 0:
+            webapp = await find_webapp_button(client_, entity)
+            if webapp:
+                webapp_url, is_simple = webapp
+                await open_case_in_webapp(
+                    client_, username, entity, webapp_url, is_simple
+                )
         state[username] = day
         save_case_state(state)
         ran += 1
