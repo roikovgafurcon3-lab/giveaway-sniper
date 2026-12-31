@@ -88,26 +88,36 @@ LOG_ALL_POSTS = os.getenv("LOG_ALL_POSTS", "0") in ("1", "true", "True")
 # Поиск именно каналов тиктокеров/инфлюенсеров (например WEST, missed).
 # Мусорные каналы вроде «Подарки подписчикам» отсеиваются фильтром.
 TGSTAT_QUERIES = [
-    "west_mrkt",
-    "west tiktok",
-    "missed_636",
-    "missed tiktok",
-    "миссед",
     "тиктокер",
     "тиктокеры",
-    "tiktok",
+    "тиктокерша",
     "тикток",
+    "tiktok",
+    "tiktoker",
+    "тиктокер раздача",
+    "тиктокер подарки",
+    "тиктокеры раздают",
+    "тикток раздача подарков",
+    "миссед",
+    "missed",
+    "west",
 ]
 TELEGRAM_SEARCH_QUERIES = [
-    "west_mrkt",
-    "west",
-    "missed_636",
-    "missed",
-    "миссед",
     "тиктокер",
     "тиктокеры",
-    "tiktok",
+    "тиктокерша",
     "тикток",
+    "tiktok",
+    "tiktoker",
+    "тиктокер раздача",
+    "тиктокер подарки",
+    "тиктокеры раздают",
+    "тикток раздача подарков",
+    "tiktok giveaway",
+    "tiktok подарки",
+    "миссед",
+    "missed",
+    "west",
 ]
 
 TIKTOKER_MARKER_RE = re.compile(
@@ -122,12 +132,17 @@ JUNK_TITLE_RE = re.compile(
 )
 
 
-def is_tiktoker_relevant(title, username="", about=""):
+def is_tiktoker_relevant(title, username="", about="", query=""):
     title_low = (title or "").lower()
     if JUNK_TITLE_RE.search(title_low):
         return False
     blob = f"{title or ''} {username or ''} {about or ''}".lower()
-    return bool(TIKTOKER_MARKER_RE.search(blob))
+    if TIKTOKER_MARKER_RE.search(blob):
+        return True
+    # Общие запросы про тиктокеров: результат может быть каналом с ником
+    # без слова tiktok в названии. Заголовок-мусор уже отсеян выше.
+    qlow = (query or "").lower()
+    return any(word in qlow for word in ("тикток", "tiktok", "токер"))
 
 TYPE_A_MIN_DELAY = 0.6
 TYPE_A_MAX_DELAY = 1.8
@@ -828,7 +843,7 @@ async def discover_tgstat_channels(client_, limit):
                 continue
             title = item.get("title") or username
             about = item.get("about") or ""
-            if not is_tiktoker_relevant(title, username, about):
+            if not is_tiktoker_relevant(title, username, about, query):
                 known_identifiers.add(key)
                 continue
             known_identifiers.add(key)
@@ -856,7 +871,7 @@ async def discover_telegram_channels(client_, limit):
         if added >= limit:
             break
         try:
-            res = await client_(SearchRequest(q=query, limit=20))
+            res = await client_(SearchRequest(q=query, limit=30))
         except errors.FloodWaitError as e:
             wait = int(e.seconds) + 1
             log(f"⏳ FloodWait при поиске «{query}»: жду {wait} сек")
@@ -882,7 +897,7 @@ async def discover_telegram_channels(client_, limit):
                 continue
             known_identifiers.add(key)
             title = getattr(chat, "title", None) or username
-            if not is_tiktoker_relevant(title, username):
+            if not is_tiktoker_relevant(title, username, query=query):
                 continue
             if not await is_channel_active_for_join(client_, chat, f"@{username}"):
                 continue
