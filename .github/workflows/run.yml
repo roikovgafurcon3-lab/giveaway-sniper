@@ -35,6 +35,7 @@ jobs:
           API_HASH: ${{ secrets.API_HASH }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
+          REPORT_BOT_TOKEN: ${{ secrets.REPORT_BOT_TOKEN }}
           TGSTAT_API_TOKEN: ${{ secrets.TGSTAT_API_TOKEN }}
           TGSTAT_COUNTRY: ru
           AI_MODEL: gemini-2.5-flash
@@ -57,6 +58,6 @@ jobs:
           date -u +%FT%TZ > .heartbeat
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .heartbeat channels.txt case_state.json
+          git add .heartbeat channels.txt case_state.json cases_report.txt unsubscribe.txt
           git diff --cached --quiet || git commit -m "heartbeat: $(date -u +%FT%TZ)"
           git push || true

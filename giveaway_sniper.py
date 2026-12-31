@@ -55,6 +55,8 @@ API_HASH = os.getenv("API_HASH", "PUT_YOUR_API_HASH_HERE").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "PUT_YOUR_GEMINI_API_KEY_HERE").strip()
 TELEGRAM_SESSION = os.getenv("TELEGRAM_SESSION", "").strip()
 TGSTAT_API_TOKEN = os.getenv("TGSTAT_API_TOKEN", "").strip()
+REPORT_BOT_TOKEN = os.getenv("REPORT_BOT_TOKEN", "").strip()
+REPORT_BOT_ALLOWED_USER = int(os.getenv("REPORT_BOT_ALLOWED_USER", "8823175136") or "0")
 TGSTAT_COUNTRY = os.getenv("TGSTAT_COUNTRY", "ru").strip() or "ru"
 TGSTAT_DISCOVERY_ON_START = os.getenv("TGSTAT_DISCOVERY_ON_START", "1") not in ("0", "false", "False")
 DISCOVERY_MAX_ADD = int(os.getenv("DISCOVERY_MAX_ADD", "25"))
@@ -69,6 +71,8 @@ BASE_DIR = Path(__file__).resolve().parent
 CHANNELS_FILE = BASE_DIR / "channels.txt"
 CASE_BOTS_FILE = BASE_DIR / "case_bots.txt"
 CASE_STATE_FILE = BASE_DIR / "case_state.json"
+CASES_REPORT_FILE = BASE_DIR / "cases_report.txt"
+UNSUBSCRIBE_FILE = BASE_DIR / "unsubscribe.txt"
 DB_FILE = BASE_DIR / "seen.db"
 
 RELOAD_INTERVAL = 60
@@ -77,33 +81,53 @@ AUTO_JOIN_DISCUSSION = True
 ARCHIVE_JOINED_CHANNELS = os.getenv("ARCHIVE_JOINED_CHANNELS", "1") not in ("0", "false", "False")
 MUTE_JOINED_CHANNELS = os.getenv("MUTE_JOINED_CHANNELS", "1") not in ("0", "false", "False")
 CLEANUP_INACTIVE_CHANNELS = os.getenv("CLEANUP_INACTIVE_CHANNELS", "1") not in ("0", "false", "False")
+CLEANUP_JUNK_CHANNELS = os.getenv("CLEANUP_JUNK_CHANNELS", "1") not in ("0", "false", "False")
 CHANNEL_MAX_INACTIVE_DAYS = int(os.getenv("CHANNEL_MAX_INACTIVE_DAYS", "30"))
 LOG_ALL_POSTS = os.getenv("LOG_ALL_POSTS", "0") in ("1", "true", "True")
 
-# Поиск каналов тиктокеров и раздач через TGStat API (нужен TGSTAT_API_TOKEN)
-# и резервный поиск через Telegram contacts.SearchRequest.
+# Поиск именно каналов тиктокеров/инфлюенсеров (например WEST, missed).
+# Мусорные каналы вроде «Подарки подписчикам» отсеиваются фильтром.
 TGSTAT_QUERIES = [
+    "west_mrkt",
+    "west tiktok",
+    "missed_636",
+    "missed tiktok",
+    "миссед",
     "тиктокер",
     "тиктокеры",
-    "тиктокерша",
-    "тикток",
     "tiktok",
-    "раздача подарков",
-    "розыгрыш подарков",
-    "подарки подписчикам",
-    "дарит подарки",
-    "закину мишку",
-    "раздача звезд",
+    "тикток",
 ]
 TELEGRAM_SEARCH_QUERIES = [
+    "west_mrkt",
+    "west",
+    "missed_636",
+    "missed",
+    "миссед",
     "тиктокер",
     "тиктокеры",
+    "tiktok",
     "тикток",
-    "тикток раздача подарков",
-    "раздача подарков",
-    "розыгрыш подарков",
-    "подарки подписчикам",
 ]
+
+TIKTOKER_MARKER_RE = re.compile(
+    r"(tiktok|тикток|тик\s*ток|токер|миссед|мисед|місед|missed|west|вест)",
+    re.IGNORECASE,
+)
+JUNK_TITLE_RE = re.compile(
+    r"(подарки\s+подписчикам|раздач|розыгрыш|бесплатн|скидк|товар|магазин|"
+    r"подборк|промокод|кейс|казино|ставк|реклам|заработ|инвестиц|обмен|"
+    r"куплю|продам|wildberries|ozon|маркет)",
+    re.IGNORECASE,
+)
+
+
+def is_tiktoker_relevant(title, username="", about=""):
+    title_low = (title or "").lower()
+    if JUNK_TITLE_RE.search(title_low):
+        return False
+    blob = f"{title or ''} {username or ''} {about or ''}".lower()
+    return bool(TIKTOKER_MARKER_RE.search(blob))
 
 TYPE_A_MIN_DELAY = 0.6
 TYPE_A_MAX_DELAY = 1.8
@@ -610,6 +634,63 @@ async def leave_channel(client_, entity, label):
         log(f"⚠️ Не удалось отписаться от {label}: {type(e).__name__}: {e}")
 
 
+async def process_unsubscribe_list(client_):
+    if not UNSUBSCRIBE_FILE.exists():
+        return
+    idents = []
+    for line in UNSUBSCRIBE_FILE.read_text(encoding="utf-8").splitlines():
+        ident = normalize_identifier(line)
+        if ident:
+            idents.append(ident)
+    if not idents:
+        return
+    log(f"🧹 Отписываюсь от {len(idents)} каналов из unsubscribe.txt")
+    done = []
+    for ident in idents:
+        try:
+            entity = await resolve_identifier(client_, ident)
+        except Exception as e:
+            log(f"⚠️ Не найден при отписке {ident}: {type(e).__name__}: {e}")
+            done.append(ident)
+            continue
+        if isinstance(entity, Channel) and getattr(entity, "broadcast", False):
+            if not getattr(entity, "left", False):
+                await leave_channel(client_, entity, ident)
+            else:
+                log(f"ℹ️ Уже не подписан: {ident}")
+        done.append(ident)
+        await asyncio.sleep(0.3)
+    remove_channel_identifiers(done)
+    UNSUBSCRIBE_FILE.write_text("# Очищено после выполнения\n", encoding="utf-8")
+    log(f"🧹 Отписка выполнена: {len(done)}")
+
+
+async def cleanup_junk_subscriptions(client_):
+    if not CLEANUP_JUNK_CHANNELS:
+        return
+    try:
+        dialogs = await client_.get_dialogs()
+    except Exception as e:
+        log(f"⚠️ Не удалось получить диалоги для чистки: {type(e).__name__}: {e}")
+        return
+    removed = []
+    for dialog in dialogs:
+        entity = getattr(dialog, "entity", None)
+        if not isinstance(entity, Channel) or not getattr(entity, "broadcast", False):
+            continue
+        title = getattr(entity, "title", None) or ""
+        username = getattr(entity, "username", None) or ""
+        if JUNK_TITLE_RE.search(title.lower()) and not is_tiktoker_relevant(title, username):
+            label = f"{title} (@{username})" if username else f"{title} ({entity.id})"
+            log(f"🧹 Мусорный канал, отписываюсь: {label}")
+            if not getattr(entity, "left", False):
+                await leave_channel(client_, entity, label)
+            removed.append("@" + username if username else str(entity.id))
+            await asyncio.sleep(0.5)
+    if removed:
+        remove_channel_identifiers(removed)
+
+
 async def ensure_joined(client_, entity, force=False):
     if not AUTO_JOIN_CHANNELS:
         return
@@ -746,6 +827,10 @@ async def discover_tgstat_channels(client_, limit):
             if key in known_identifiers:
                 continue
             title = item.get("title") or username
+            about = item.get("about") or ""
+            if not is_tiktoker_relevant(title, username, about):
+                known_identifiers.add(key)
+                continue
             known_identifiers.add(key)
             try:
                 entity = await resolve_identifier(client_, ident)
@@ -797,6 +882,8 @@ async def discover_telegram_channels(client_, limit):
                 continue
             known_identifiers.add(key)
             title = getattr(chat, "title", None) or username
+            if not is_tiktoker_relevant(title, username):
+                continue
             if not await is_channel_active_for_join(client_, chat, f"@{username}"):
                 continue
             if await register_entity(client_, chat, force_join=True):
@@ -949,12 +1036,28 @@ def save_case_state(state):
         log(f"⚠️ [Кейсы] не удалось сохранить состояние: {type(e).__name__}: {e}")
 
 
+def append_case_report(username, text):
+    stamp = datetime.now(MOSCOW_TZ).strftime("%Y-%m-%d %H:%M")
+    existing = ""
+    if CASES_REPORT_FILE.exists():
+        existing = CASES_REPORT_FILE.read_text(encoding="utf-8").strip()
+    if not existing or existing == "Пока ничего не выпадало.":
+        existing = "🎁 ОТЧЁТ ПО КЕЙСАМ"
+    entry = f"[{stamp}] Бот: @{username}\n{(text or '(без текста)')[:900]}"
+    content = existing.rstrip() + "\n\n" + "-" * 30 + "\n\n" + entry
+    try:
+        CASES_REPORT_FILE.write_text(content + "\n", encoding="utf-8")
+    except Exception as e:
+        log(f"⚠️ [Кейсы] не удалось записать отчёт: {type(e).__name__}: {e}")
+
+
 async def notify_case_result(client_, username, text, message_id=None):
     key = (username.casefold(), message_id)
     if message_id is not None and key in case_notified_messages:
         return
     if message_id is not None:
         case_notified_messages.add(key)
+    append_case_report(username, text)
     body = (
         "🎁 Возможный дроп в кейсе!\n"
         f"Бот: @{username}\n"
@@ -966,6 +1069,143 @@ async def notify_case_result(client_, username, text, message_id=None):
         log(f"📩 [Кейсы] @{username}: результат отправлен в Избранное")
     except Exception as e:
         log(f"⚠️ [Кейсы] @{username}: не удалось отправить в Избранное: {type(e).__name__}: {e}")
+
+
+async def sync_case_report_from_saved(client_):
+    try:
+        msgs = await client_.get_messages("me", limit=300)
+    except Exception as e:
+        log(f"⚠️ [Кейсы] не удалось прочитать Избранное: {type(e).__name__}: {e}")
+        return
+    entries = []
+    for msg in msgs or []:
+        text = msg.message or ""
+        if "Возможный дроп в кейсе" not in text:
+            continue
+        date = getattr(msg, "date", None)
+        stamp = date.astimezone(MOSCOW_TZ).strftime("%Y-%m-%d %H:%M") if date else ""
+        entries.append((stamp, text))
+    entries.sort(key=lambda x: x[0])
+    if entries:
+        content = "🎁 ОТЧЁТ ПО КЕЙСАМ\n\n" + (
+            "\n\n" + "-" * 30 + "\n\n"
+        ).join(f"[{stamp}]\n{text}" for stamp, text in entries)
+    else:
+        content = "Пока ничего не выпадало."
+    try:
+        CASES_REPORT_FILE.write_text(content + "\n", encoding="utf-8")
+    except Exception as e:
+        log(f"⚠️ [Кейсы] не удалось сохранить отчёт: {type(e).__name__}: {e}")
+    log(f"📊 [Кейсы] отчёт синхронизирован из Избранного: записей {len(entries)}")
+
+
+def build_cases_report_text():
+    text = ""
+    if CASES_REPORT_FILE.exists():
+        text = CASES_REPORT_FILE.read_text(encoding="utf-8").strip()
+    if not text or text == "Пока ничего не выпадало.":
+        text = "🎁 Отчёт по кейсам\n\nПока ничего не выпадало."
+    state = load_case_state()
+    if state:
+        dates = [d for d in state.values() if isinstance(d, str)]
+        if dates:
+            text += f"\n\nПоследний запуск кейсов: {max(dates)} (МСК)"
+    return text
+
+
+def build_channels_report_text():
+    lines = ["📡 Отслеживаемые каналы:"]
+    idents = read_channel_identifiers()
+    if idents:
+        lines.extend(idents)
+    else:
+        lines.append("(пусто)")
+    return "\n".join(lines)
+
+
+def build_status_report_text():
+    state = load_case_state()
+    dates = [d for d in state.values() if isinstance(d, str)]
+    last = max(dates) if dates else "нет"
+    return (
+        "🤖 giveaway-sniper работает\n"
+        f"Каналов в списке: {len(read_channel_identifiers())}\n"
+        f"Ботов с кейсами: {len(read_case_bots())}\n"
+        f"Последний запуск кейсов: {last} (МСК)"
+    )
+
+
+def _bot_api_sync(method, token, params=None, timeout=35):
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = urllib.parse.urlencode(params or {}).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"User-Agent": "giveaway-sniper/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _bot_send_chunks_sync(token, chat_id, text):
+    text = text or "(пусто)"
+    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)] or ["(пусто)"]
+    for chunk in chunks:
+        _bot_api_sync(
+            "sendMessage",
+            token,
+            {
+                "chat_id": chat_id,
+                "text": chunk,
+                "disable_web_page_preview": "true",
+            },
+            timeout=25,
+        )
+
+
+async def report_bot_loop(client_):
+    if not REPORT_BOT_TOKEN:
+        return
+    log("🤖 Отчёт-бот запущен")
+    offset = 0
+    while True:
+        try:
+            res = await asyncio.to_thread(
+                _bot_api_sync,
+                "getUpdates",
+                REPORT_BOT_TOKEN,
+                {"timeout": 25, "offset": offset, "allowed_updates": json.dumps(["message"])},
+                35,
+            )
+            if not res.get("ok"):
+                log(f"⚠️ [Отчёт-бот] getUpdates: {res.get('description')}")
+                await asyncio.sleep(5)
+                continue
+            for update in res.get("result") or []:
+                offset = max(offset, int(update.get("update_id", 0)) + 1)
+                msg = update.get("message") or {}
+                chat = msg.get("chat") or {}
+                user = msg.get("from") or {}
+                uid = user.get("id")
+                if REPORT_BOT_ALLOWED_USER and uid != REPORT_BOT_ALLOWED_USER:
+                    continue
+                chat_id = chat.get("id")
+                if not chat_id:
+                    continue
+                text = (msg.get("text") or "").strip().lower()
+                if text.startswith("/channels"):
+                    answer = build_channels_report_text()
+                elif text.startswith("/status"):
+                    answer = build_status_report_text()
+                else:
+                    answer = build_cases_report_text()
+                await asyncio.to_thread(_bot_send_chunks_sync, REPORT_BOT_TOKEN, chat_id, answer)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log(f"⚠️ [Отчёт-бот] {type(e).__name__}: {e}")
+            await asyncio.sleep(3)
 
 
 async def on_case_bot_message(event):
@@ -1512,8 +1752,13 @@ async def main():
     )
     log(f"📄 Файл каналов: {CHANNELS_FILE}")
 
+    await process_unsubscribe_list(client)
+    await cleanup_junk_subscriptions(client)
+
     loaded = await load_channels(client)
     log(f"📡 Загружено каналов из файла: {loaded}")
+
+    await sync_case_report_from_saved(client)
 
     if TGSTAT_DISCOVERY_ON_START:
         await discover_new_channels(client)
@@ -1526,12 +1771,14 @@ async def main():
 
     reload_task = asyncio.create_task(reload_channels_loop(client))
     cases_task = asyncio.create_task(cases_loop(client))
+    report_task = asyncio.create_task(report_bot_loop(client))
     try:
         await client.run_until_disconnected()
     finally:
         reload_task.cancel()
         cases_task.cancel()
-        for task in (reload_task, cases_task):
+        report_task.cancel()
+        for task in (reload_task, cases_task, report_task):
             try:
                 await task
             except asyncio.CancelledError:
