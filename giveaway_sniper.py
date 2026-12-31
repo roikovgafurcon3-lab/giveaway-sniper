@@ -9,17 +9,21 @@
 """
 
 import asyncio
+import json
 import os
 import random
 import re
 import sqlite3
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 from telethon import TelegramClient, errors, events, utils
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.contacts import SearchRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
 from telethon.tl.types import Channel, PeerChannel, User
 
@@ -43,6 +47,10 @@ API_ID = int(os.getenv("API_ID", "0") or "0")
 API_HASH = os.getenv("API_HASH", "PUT_YOUR_API_HASH_HERE").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "PUT_YOUR_GEMINI_API_KEY_HERE").strip()
 TELEGRAM_SESSION = os.getenv("TELEGRAM_SESSION", "").strip()
+TGSTAT_API_TOKEN = os.getenv("TGSTAT_API_TOKEN", "").strip()
+TGSTAT_COUNTRY = os.getenv("TGSTAT_COUNTRY", "ru").strip() or "ru"
+TGSTAT_DISCOVERY_ON_START = os.getenv("TGSTAT_DISCOVERY_ON_START", "1") not in ("0", "false", "False")
+DISCOVERY_MAX_ADD = int(os.getenv("DISCOVERY_MAX_ADD", "25"))
 
 AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")
 AI_TIMEOUT = float(os.getenv("AI_TIMEOUT", "15"))
@@ -58,6 +66,31 @@ RELOAD_INTERVAL = 60
 AUTO_JOIN_CHANNELS = True
 AUTO_JOIN_DISCUSSION = True
 LOG_ALL_POSTS = os.getenv("LOG_ALL_POSTS", "0") in ("1", "true", "True")
+
+# Поиск каналов тиктокеров и раздач через TGStat API (нужен TGSTAT_API_TOKEN)
+# и резервный поиск через Telegram contacts.SearchRequest.
+TGSTAT_QUERIES = [
+    "тиктокер",
+    "тиктокеры",
+    "тиктокерша",
+    "тикток",
+    "tiktok",
+    "раздача подарков",
+    "розыгрыш подарков",
+    "подарки подписчикам",
+    "дарит подарки",
+    "закину мишку",
+    "раздача звезд",
+]
+TELEGRAM_SEARCH_QUERIES = [
+    "тиктокер",
+    "тиктокеры",
+    "тикток",
+    "тикток раздача подарков",
+    "раздача подарков",
+    "розыгрыш подарков",
+    "подарки подписчикам",
+]
 
 TYPE_A_MIN_DELAY = 0.6
 TYPE_A_MAX_DELAY = 1.8
@@ -398,6 +431,15 @@ def read_channel_identifiers():
     return result
 
 
+def append_channel(ident):
+    ensure_channels_file()
+    existing = CHANNELS_FILE.read_text(encoding="utf-8")
+    with CHANNELS_FILE.open("a", encoding="utf-8") as f:
+        if existing and not existing.endswith("\n"):
+            f.write("\n")
+        f.write(ident + "\n")
+
+
 # ========================= КАНАЛЫ =========================
 
 async def resolve_identifier(client_, ident):
@@ -434,7 +476,7 @@ async def ensure_joined(client_, entity, force=False):
         log(f"⚠️ Не удалось вступить в {title}: {type(e).__name__}: {e}")
 
 
-async def register_entity(client_, entity):
+async def register_entity(client_, entity, force_join=False):
     peer_id = utils.get_peer_id(entity)
     if peer_id in channels_by_peer:
         return False
@@ -443,7 +485,7 @@ async def register_entity(client_, entity):
     username = getattr(entity, "username", None)
     display = f"{title} (@{username})" if username else title
 
-    await ensure_joined(client_, entity)
+    await ensure_joined(client_, entity, force=force_join)
 
     channels_by_peer[peer_id] = entity
     channel_titles[peer_id] = display
@@ -490,6 +532,126 @@ async def reload_channels_loop(client_):
             raise
         except Exception as e:
             log(f"❌ Ошибка перечитывания channels.txt: {type(e).__name__}: {e}")
+
+
+# ========================= ПОИСК КАНАЛОВ =========================
+
+def _tgstat_search_sync(query, limit=50):
+    params = {
+        "token": TGSTAT_API_TOKEN,
+        "q": query,
+        "search_by_description": 1,
+        "peer_type": "channel",
+        "language": "russian",
+        "country": TGSTAT_COUNTRY,
+        "limit": limit,
+    }
+    url = "https://api.tgstat.ru/channels/search?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "giveaway-sniper/1.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    if data.get("status") != "ok":
+        raise RuntimeError(str(data.get("error") or data))
+    return (data.get("response") or {}).get("items") or []
+
+
+async def discover_tgstat_channels(client_, limit):
+    added = 0
+    for query in TGSTAT_QUERIES:
+        if added >= limit:
+            break
+        try:
+            items = await asyncio.to_thread(_tgstat_search_sync, query, 50)
+        except Exception as e:
+            log(f"⚠️ TGStat «{query}»: {type(e).__name__}: {e}")
+            continue
+
+        for item in items:
+            if added >= limit:
+                break
+            username = str(item.get("username") or "").lstrip("@").strip()
+            if not username:
+                continue
+            ident = "@" + username
+            key = ident.casefold()
+            if key in known_identifiers:
+                continue
+            title = item.get("title") or username
+            known_identifiers.add(key)
+            try:
+                entity = await resolve_identifier(client_, ident)
+            except Exception as e:
+                log(f"⚠️ TGStat: не удалось получить {ident}: {type(e).__name__}: {e}")
+                continue
+            if not isinstance(entity, Channel) or not getattr(entity, "broadcast", False):
+                continue
+            if getattr(entity, "megagroup", False) or getattr(entity, "scam", False) or getattr(entity, "fake", False):
+                continue
+            if await register_entity(client_, entity, force_join=True):
+                append_channel(ident)
+                added += 1
+                log(f"🔎 TGStat: добавлен {ident} — {title}")
+    return added
+
+
+async def discover_telegram_channels(client_, limit):
+    added = 0
+    for query in TELEGRAM_SEARCH_QUERIES:
+        if added >= limit:
+            break
+        try:
+            res = await client_(SearchRequest(q=query, limit=20))
+        except errors.FloodWaitError as e:
+            wait = int(e.seconds) + 1
+            log(f"⏳ FloodWait при поиске «{query}»: жду {wait} сек")
+            await asyncio.sleep(wait)
+            continue
+        except Exception as e:
+            log(f"⚠️ Telegram-поиск «{query}»: {type(e).__name__}: {e}")
+            continue
+
+        for chat in (getattr(res, "chats", None) or []):
+            if added >= limit:
+                break
+            if not isinstance(chat, Channel) or not getattr(chat, "broadcast", False):
+                continue
+            if getattr(chat, "megagroup", False) or getattr(chat, "scam", False) or getattr(chat, "fake", False):
+                continue
+            username = getattr(chat, "username", None)
+            if not username:
+                continue
+            ident = "@" + username
+            key = ident.casefold()
+            if key in known_identifiers:
+                continue
+            known_identifiers.add(key)
+            title = getattr(chat, "title", None) or username
+            if await register_entity(client_, chat, force_join=True):
+                append_channel(ident)
+                added += 1
+                log(f"🔎 Telegram-поиск: добавлен {ident} — {title}")
+    return added
+
+
+async def discover_new_channels(client_):
+    added = 0
+    if TGSTAT_API_TOKEN:
+        added = await discover_tgstat_channels(client_, DISCOVERY_MAX_ADD)
+        if added:
+            log(f"🔎 TGStat: добавлено каналов: {added}")
+    else:
+        log("⚠️ TGSTAT_API_TOKEN не задан — ищу через Telegram SearchRequest")
+
+    if added < DISCOVERY_MAX_ADD:
+        rest = DISCOVERY_MAX_ADD - added
+        found = await discover_telegram_channels(client_, rest)
+        added += found
+        if found:
+            log(f"🔎 Telegram-поиск: добавлено каналов: {found}")
+
+    if not added:
+        log("🔎 Поиск каналов: новых не найдено")
+    return added
 
 
 # ========================= ФАКТЫ / УВЕДОМЛЕНИЯ =========================
@@ -940,6 +1102,9 @@ async def main():
 
     loaded = await load_channels(client)
     log(f"📡 Загружено каналов из файла: {loaded}")
+
+    if TGSTAT_DISCOVERY_ON_START:
+        await discover_new_channels(client)
 
     if not channels_by_peer:
         log(

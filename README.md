@@ -18,6 +18,7 @@ Telegram userbot для быстрых комментариев под пост�
 - `API_HASH` — 32 hex-символа
 - `TELEGRAM_SESSION` — строка `StringSession` от авторизованного аккаунта
 - `GEMINI_API_KEY` — по желанию, для постов типа Б
+- `TGSTAT_API_TOKEN` — по желанию, для поиска каналов тиктокеров через API TGStat (нужен тариф API Stat S+); если не задан, поиск идёт через Telegram `contacts.SearchRequest`
 
 Запуск: **Actions → giveaway-sniper → Run workflow**.
 
