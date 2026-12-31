@@ -65,6 +65,7 @@ DB_FILE = BASE_DIR / "seen.db"
 RELOAD_INTERVAL = 60
 AUTO_JOIN_CHANNELS = True
 AUTO_JOIN_DISCUSSION = True
+ARCHIVE_JOINED_CHANNELS = os.getenv("ARCHIVE_JOINED_CHANNELS", "1") not in ("0", "false", "False")
 LOG_ALL_POSTS = os.getenv("LOG_ALL_POSTS", "0") in ("1", "true", "True")
 
 # Поиск каналов тиктокеров и раздач через TGStat API (нужен TGSTAT_API_TOKEN)
@@ -456,6 +457,25 @@ async def resolve_identifier(client_, ident):
                 raise
 
 
+async def archive_dialog(client_, entity, title):
+    if not ARCHIVE_JOINED_CHANNELS:
+        return
+    try:
+        await client_.edit_folder(entity, 1)
+        log(f"📦 Канал в архиве: {title}")
+    except errors.FloodWaitError as e:
+        wait = int(e.seconds) + 1
+        log(f"⏳ FloodWait при архивировании {title}: жду {wait} сек")
+        await asyncio.sleep(wait)
+        try:
+            await client_.edit_folder(entity, 1)
+            log(f"📦 Канал в архиве: {title}")
+        except Exception:
+            pass
+    except Exception as e:
+        log(f"⚠️ Не удалось архивировать {title}: {type(e).__name__}: {e}")
+
+
 async def ensure_joined(client_, entity, force=False):
     if not AUTO_JOIN_CHANNELS:
         return
@@ -474,6 +494,9 @@ async def ensure_joined(client_, entity, force=False):
         await asyncio.sleep(wait)
     except errors.RPCError as e:
         log(f"⚠️ Не удалось вступить в {title}: {type(e).__name__}: {e}")
+        return
+
+    await archive_dialog(client_, entity, title)
 
 
 async def register_entity(client_, entity, force_join=False):
@@ -563,7 +586,10 @@ async def discover_tgstat_channels(client_, limit):
         try:
             items = await asyncio.to_thread(_tgstat_search_sync, query, 50)
         except Exception as e:
-            log(f"⚠️ TGStat «{query}»: {type(e).__name__}: {e}")
+            msg = str(e)
+            log(f"⚠️ TGStat «{query}»: {type(e).__name__}: {msg}")
+            if "no_active_subscription" in msg or "invalid_token" in msg:
+                break
             continue
 
         for item in items:
