@@ -313,6 +313,7 @@ case_bot_entities = {}
 case_bots_registered = set()
 case_notified_messages = set()
 case_baselines = {}
+case_bots_muted = set()
 
 # ========================= БАЗА / ЛОГИ =========================
 
@@ -1253,6 +1254,16 @@ async def ensure_case_bot_handler(client_, username, entity):
     client_.add_event_handler(on_case_bot_message, events.NewMessage(chats=entity))
 
 
+def message_has_webapp(msg):
+    for row in (getattr(msg, "buttons", None) or []):
+        for btn in row:
+            raw = getattr(btn, "button", None)
+            cls = type(raw).__name__.lower() if raw is not None else ""
+            if "webapp" in cls or "webview" in cls:
+                return True
+    return False
+
+
 def iter_callback_buttons(msg):
     for row in (getattr(msg, "buttons", None) or []):
         for btn in row:
@@ -1301,6 +1312,8 @@ async def click_case_buttons(client_, username, entity):
             if target_msg is not None:
                 break
         if target_msg is None:
+            if any(message_has_webapp(m) for m in (msgs or [])):
+                log(f"📱 [Кейсы] @{username}: кейс только в мини-аппе (WebApp) — Telethon его открыть не может")
             break
         try:
             await target_msg.click(text=target_text)
@@ -1317,6 +1330,31 @@ async def click_case_buttons(client_, username, entity):
         await asyncio.sleep(CASES_WAIT_AFTER_CLICK)
     await scan_case_messages(client_, username, entity)
     return clicked
+
+
+async def mute_case_bots_from_dialogs(client_):
+    bots = {b.casefold() for b in read_case_bots()}
+    if not bots:
+        return
+    try:
+        dialogs = await client_.get_dialogs()
+    except Exception as e:
+        log(f"⚠️ [Кейсы] не удалось прочитать диалоги для mute: {type(e).__name__}: {e}")
+        return
+    muted = 0
+    for dialog in dialogs:
+        entity = getattr(dialog, "entity", None)
+        if not isinstance(entity, User) or not getattr(entity, "bot", False):
+            continue
+        username = (getattr(entity, "username", None) or "")
+        peer_id = utils.get_peer_id(entity)
+        if username.casefold() not in bots or peer_id in case_bots_muted:
+            continue
+        await mute_dialog(client_, entity, f"@{username}")
+        case_bots_muted.add(peer_id)
+        muted += 1
+    if muted:
+        log(f"🔕 [Кейсы] выключены уведомления у ботов: {muted}")
 
 
 async def run_daily_cases(client_):
@@ -1355,6 +1393,7 @@ async def run_daily_cases(client_):
             continue
 
         await ensure_case_bot_handler(client_, username, entity)
+        await mute_dialog(client_, entity, f"@{username}")
         baseline = 0
         try:
             hist = await client_.get_messages(entity, limit=1)
@@ -1769,6 +1808,7 @@ async def main():
 
     await process_unsubscribe_list(client)
     await cleanup_junk_subscriptions(client)
+    await mute_case_bots_from_dialogs(client)
 
     loaded = await load_channels(client)
     log(f"📡 Загружено каналов из файла: {loaded}")
