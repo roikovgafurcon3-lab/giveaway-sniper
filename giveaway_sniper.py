@@ -25,6 +25,7 @@ from telethon.sessions import StringSession
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest
 from telethon.tl.functions.contacts import SearchRequest
+from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.functions.messages import (
     GetDiscussionMessageRequest,
     RequestSimpleWebViewRequest,
@@ -80,8 +81,10 @@ BASE_DIR = Path(__file__).resolve().parent
 CHANNELS_FILE = BASE_DIR / "channels.txt"
 CASE_BOTS_FILE = BASE_DIR / "case_bots.txt"
 CASE_STATE_FILE = BASE_DIR / "case_state.json"
+CASE_STATUS_FILE = BASE_DIR / "cases_status.json"
 CASES_REPORT_FILE = BASE_DIR / "cases_report.txt"
 UNSUBSCRIBE_FILE = BASE_DIR / "unsubscribe.txt"
+BLOCKED_FILE = BASE_DIR / "blocked_channels.txt"
 DB_FILE = BASE_DIR / "seen.db"
 
 RELOAD_INTERVAL = 60
@@ -130,7 +133,8 @@ TELEGRAM_SEARCH_QUERIES = [
 ]
 
 TIKTOKER_MARKER_RE = re.compile(
-    r"(tiktok|тикток|тик\s*ток|токер|миссед|мисед|місед|missed|west|вест)",
+    r"(tiktok|тикток|тик\s*ток|токер|миссед|мисед|місед|missed|"
+    r"(?<![a-z])west(?![a-z])|(?<![а-яё])вест(?![а-яё]))",
     re.IGNORECASE,
 )
 JUNK_TITLE_RE = re.compile(
@@ -689,6 +693,7 @@ async def process_unsubscribe_list(client_):
         done.append(ident)
         await asyncio.sleep(0.3)
     remove_channel_identifiers(done)
+    add_blocked_identifiers(done)
     UNSUBSCRIBE_FILE.write_text("# Очищено после выполнения\n", encoding="utf-8")
     log(f"🧹 Отписка выполнена: {len(done)}")
 
@@ -767,6 +772,10 @@ async def load_channels(client_):
         if key in known_identifiers:
             continue
         known_identifiers.add(key)
+        if key in read_blocked_identifiers():
+            log(f"🚫 {ident} в blocked_channels.txt — пропускаю")
+            remove_channel_identifiers([ident])
+            continue
 
         try:
             entity = await resolve_identifier(client_, ident)
@@ -852,7 +861,7 @@ async def discover_tgstat_channels(client_, limit):
                 continue
             ident = "@" + username
             key = ident.casefold()
-            if key in known_identifiers:
+            if key in known_identifiers or key in read_blocked_identifiers():
                 continue
             title = item.get("title") or username
             about = item.get("about") or ""
@@ -906,7 +915,7 @@ async def discover_telegram_channels(client_, limit):
                 continue
             ident = "@" + username
             key = ident.casefold()
-            if key in known_identifiers:
+            if key in known_identifiers or key in read_blocked_identifiers():
                 continue
             known_identifiers.add(key)
             title = getattr(chat, "title", None) or username
@@ -1028,6 +1037,36 @@ def moscow_day():
     return datetime.now(MOSCOW_TZ).date().isoformat()
 
 
+def read_blocked_identifiers():
+    if not BLOCKED_FILE.exists():
+        return set()
+    result = set()
+    for line in BLOCKED_FILE.read_text(encoding="utf-8").splitlines():
+        ident = normalize_identifier(line)
+        if ident:
+            result.add(ident.casefold())
+    return result
+
+
+def add_blocked_identifiers(identifiers):
+    existing = set()
+    if BLOCKED_FILE.exists():
+        existing = {l.strip() for l in BLOCKED_FILE.read_text(encoding="utf-8").splitlines() if l.strip()}
+    lines = [l for l in existing]
+    for ident in identifiers:
+        norm = normalize_identifier(ident)
+        if norm and norm.casefold() not in {x.casefold() for x in existing if not x.startswith("#")}:
+            lines.append(norm)
+    try:
+        BLOCKED_FILE.write_text(
+            "# Каналы, на которые больше нельзя подписываться\n"
+            + "\n".join(l for l in lines if not l.startswith("#")) + "\n",
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log(f"⚠️ Не удалось обновить blocked_channels.txt: {type(e).__name__}: {e}")
+
+
 def read_case_bots():
     if not CASE_BOTS_FILE.exists():
         return []
@@ -1062,6 +1101,36 @@ def save_case_state(state):
         )
     except Exception as e:
         log(f"⚠️ [Кейсы] не удалось сохранить состояние: {type(e).__name__}: {e}")
+
+
+def load_case_status():
+    try:
+        if not CASE_STATUS_FILE.exists():
+            return {}
+        data = json.loads(CASE_STATUS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_case_status(data):
+    try:
+        CASE_STATUS_FILE.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log(f"⚠️ [Кейсы] не удалось сохранить статусы: {type(e).__name__}: {e}")
+
+
+def set_case_status(username, status, detail=""):
+    data = load_case_status()
+    data[username] = {
+        "time": datetime.now(MOSCOW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "status": str(status)[:100],
+        "detail": str(detail or "")[:900],
+    }
+    save_case_status(data)
 
 
 def append_case_report(username, text):
@@ -1138,6 +1207,20 @@ def build_cases_report_text():
         dates = [d for d in state.values() if isinstance(d, str)]
         if dates:
             text += f"\n\nПоследний запуск кейсов: {max(dates)} (МСК)"
+
+    statuses = load_case_status()
+    bots = read_case_bots()
+    if bots:
+        lines = ["", "📋 По каждому боту:"]
+        for username in bots:
+            info = statuses.get(username)
+            if not info:
+                lines.append(f"@{username}: ещё не запускался")
+            else:
+                lines.append(
+                    f"@{username}: {info.get('status', '?')} — {info.get('detail', '')[:400]}"
+                )
+        text += "\n" + "\n".join(lines)
     return text
 
 
@@ -1325,7 +1408,7 @@ async def click_case_buttons(client_, username, entity):
                 break
         if target_msg is None:
             if any(message_has_webapp(m) for m in (msgs or [])):
-                log(f"📱 [Кейсы] @{username}: кейс только в мини-аппе (WebApp) — Telethon его открыть не может")
+                log(f"📱 [Кейсы] @{username}: есть WebApp-кнопка, пробую открыть через Playwright")
             break
         try:
             await target_msg.click(text=target_text)
@@ -1356,16 +1439,53 @@ def extract_webapp_buttons(msg):
     return out
 
 
-async def find_webapp_button(client_, entity):
+async def find_webapp_button(client_, entity, username):
     try:
         msgs = await client_.get_messages(entity, limit=10)
     except Exception:
-        return None
+        msgs = []
     for msg in msgs or []:
         buttons = extract_webapp_buttons(msg)
         if buttons:
-            return buttons[0]
+            url, is_simple = buttons[0]
+            return url, ("simple" if is_simple else "inline")
+    # Кнопка меню бота / главный Mini App
+    try:
+        full = await client_(GetFullUserRequest(entity))
+        full_user = getattr(full, "full_user", None)
+        bot_info = getattr(full_user, "bot_info", None) if full_user else None
+        menu_button = getattr(bot_info, "menu_button", None) if bot_info else None
+        url = getattr(menu_button, "url", None) if menu_button else None
+        if url:
+            return url, "menu"
+    except Exception as e:
+        log(f"⚠️ [Кейсы] @{username}: не удалось получить menu button: {type(e).__name__}: {e}")
+    if getattr(entity, "bot_has_main_app", False):
+        return f"https://t.me/{username}", "main"
     return None
+
+
+async def get_visible_button_texts(page):
+    js = r'''
+    () => {
+      const els = Array.from(document.querySelectorAll('button, a, [role="button"], [onclick], [class*="btn"], [class*="button"]'));
+      const out = [];
+      for (const el of els) {
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || el.disabled) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) continue;
+        const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+        if (t && t.length <= 80 && !out.includes(t)) out.push(t);
+        if (out.length >= 40) break;
+      }
+      return out;
+    }
+    '''
+    try:
+        return await page.evaluate(js)
+    except Exception:
+        return []
 
 
 async def click_webapp_free_button(page):
@@ -1392,11 +1512,11 @@ async def click_webapp_free_button(page):
     try:
         clicked_text = await page.evaluate(js)
     except Exception:
-        return False
+        return None
     if clicked_text:
         log(f"🖱 [Кейсы WebApp]: нажал «{clicked_text[:60]}»")
-        return True
-    return False
+        return clicked_text
+    return None
 
 
 async def notify_webapp_result(client_, username, text, screenshot_path):
@@ -1427,32 +1547,41 @@ async def notify_webapp_result(client_, username, text, screenshot_path):
         pass
 
 
-async def open_case_in_webapp(client_, username, bot_entity, button_url, is_simple):
+async def open_case_in_webapp(client_, username, bot_entity, button_url, mode):
     if not PLAYWRIGHT_ENABLED or async_playwright is None:
         log(f"⚠️ [Кейсы WebApp] @{username}: Playwright не установлен — пропускаю")
+        set_case_status(username, "playwright_missing", "Playwright не установлен")
         return
+    set_case_status(username, "webapp_request", f"mode={mode}, url={button_url[:160]}")
     try:
-        if is_simple:
+        if mode == "simple":
             res = await client_(
                 RequestSimpleWebViewRequest(bot=bot_entity, platform="android", url=button_url)
             )
         else:
-            res = await client_(
-                RequestWebViewRequest(
-                    peer=bot_entity, bot=bot_entity, platform="android", url=button_url
-                )
-            )
+            kwargs = {
+                "peer": bot_entity,
+                "bot": bot_entity,
+                "platform": "android",
+                "url": button_url,
+            }
+            if mode in ("menu", "main"):
+                kwargs["from_bot_menu"] = True
+            res = await client_(RequestWebViewRequest(**kwargs))
         web_url = getattr(res, "url", None)
     except errors.FloodWaitError as e:
         wait = int(e.seconds) + 1
         log(f"⏳ [Кейсы WebApp] FloodWait при requestWebView: жду {wait} сек")
+        set_case_status(username, "webapp_floodwait", f"FloodWait {wait} сек")
         await asyncio.sleep(wait)
         return
     except Exception as e:
         log(f"⚠️ [Кейсы WebApp] @{username}: requestWebView не сработал: {type(e).__name__}: {e}")
+        set_case_status(username, "webapp_request_error", f"{type(e).__name__}: {e}")
         return
     if not web_url:
         log(f"⚠️ [Кейсы WebApp] @{username}: пустой URL мини-аппа")
+        set_case_status(username, "webapp_empty_url", "requestWebView вернул пустой URL")
         return
 
     log(f"🌐 [Кейсы WebApp] @{username}: открываю мини-апп через Playwright")
@@ -1476,10 +1605,12 @@ async def open_case_in_webapp(client_, username, bot_entity, button_url, is_simp
             await page.goto(web_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(3000)
 
-            clicked = 0
+            visible_buttons = await get_visible_button_texts(page)
+            clicked_texts = []
             for _ in range(WEBAPP_MAX_CLICKS):
-                if await click_webapp_free_button(page):
-                    clicked += 1
+                clicked_text = await click_webapp_free_button(page)
+                if clicked_text:
+                    clicked_texts.append(clicked_text)
                     await page.wait_for_timeout(int(WEBAPP_WAIT_AFTER_CLICK * 1000))
                 else:
                     break
@@ -1491,16 +1622,28 @@ async def open_case_in_webapp(client_, username, bot_entity, button_url, is_simp
             await page.screenshot(path=screenshot_path, full_page=False)
             await browser.close()
 
-        if clicked > 0 or CASE_RESULT_RE.search(page_text or ""):
+        buttons_preview = " | ".join(visible_buttons[:20])
+        if clicked_texts or CASE_RESULT_RE.search(page_text or ""):
+            set_case_status(
+                username,
+                "webapp_result",
+                f"нажал: {clicked_texts}; кнопки: {buttons_preview}; текст: {(page_text or '')[:250]}",
+            )
             await notify_webapp_result(client_, username, page_text, screenshot_path)
         else:
             log(f"🌐 [Кейсы WebApp] @{username}: мини-апп открыт, бесплатная кнопка не найдена")
+            set_case_status(
+                username,
+                "webapp_no_free_button",
+                f"кнопки на странице: {buttons_preview}; текст: {(page_text or '')[:250]}",
+            )
             try:
                 os.remove(screenshot_path)
             except Exception:
                 pass
     except Exception as e:
         log(f"⚠️ [Кейсы WebApp] @{username}: ошибка Playwright: {type(e).__name__}: {e}")
+        set_case_status(username, "webapp_playwright_error", f"{type(e).__name__}: {e}")
         try:
             os.remove(screenshot_path)
         except Exception:
@@ -1553,16 +1696,19 @@ async def run_daily_cases(client_):
             entity = await resolve_identifier(client_, "@" + username)
         except Exception as e:
             log(f"⚠️ [Кейсы] @{username}: не найден ({type(e).__name__}: {e})")
+            set_case_status(username, "not_found", f"{type(e).__name__}: {e}")
             state[username] = day
             save_case_state(state)
             continue
         if not isinstance(entity, User) or not getattr(entity, "bot", False):
             log(f"⚠️ [Кейсы] @{username}: это не бот, пропускаю")
+            set_case_status(username, "not_bot", "цель не является ботом")
             state[username] = day
             save_case_state(state)
             continue
         if getattr(entity, "scam", False) or getattr(entity, "fake", False):
             log(f"⚠️ [Кейсы] @{username}: помечен как scam/fake, пропускаю")
+            set_case_status(username, "scam_fake", "бот помечен как scam/fake")
             state[username] = day
             save_case_state(state)
             continue
@@ -1577,28 +1723,40 @@ async def run_daily_cases(client_):
         except Exception:
             baseline = 0
         case_baselines[username] = baseline
+        set_case_status(username, "sending_start", "отправляю /start")
         try:
             await client_.send_message(entity, "/start")
         except errors.FloodWaitError as e:
             wait = int(e.seconds) + 1
             log(f"⏳ [Кейсы] FloodWait при /start @{username}: жду {wait} сек")
+            set_case_status(username, "floodwait", f"FloodWait {wait} сек на /start")
             await asyncio.sleep(wait)
             continue
         except Exception as e:
             log(f"⚠️ [Кейсы] @{username}: не удалось отправить /start: {type(e).__name__}: {e}")
+            set_case_status(username, "start_error", f"{type(e).__name__}: {e}")
             state[username] = day
             save_case_state(state)
             continue
 
         await asyncio.sleep(CASES_WAIT_AFTER_START)
         clicked = await click_case_buttons(client_, username, entity)
-        if clicked == 0:
-            webapp = await find_webapp_button(client_, entity)
+        if clicked > 0:
+            set_case_status(username, "callback_clicked", f"нажато callback-кнопок: {clicked}")
+        else:
+            webapp = await find_webapp_button(client_, entity, username)
             if webapp:
-                webapp_url, is_simple = webapp
+                webapp_url, mode = webapp
                 await open_case_in_webapp(
-                    client_, username, entity, webapp_url, is_simple
+                    client_, username, entity, webapp_url, mode
                 )
+            else:
+                set_case_status(
+                    username,
+                    "no_webapp_button",
+                    "callback-кнопок нет; WebApp-кнопка в сообщениях и меню бота не найдены",
+                )
+                log(f"⚠️ [Кейсы] @{username}: WebApp-кнопка/меню не найдены")
         state[username] = day
         save_case_state(state)
         ran += 1
