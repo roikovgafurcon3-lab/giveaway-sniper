@@ -1133,6 +1133,19 @@ def set_case_status(username, status, detail=""):
     save_case_status(data)
 
 
+def short_drop_text(text, limit=140):
+    raw = text or ""
+    lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines() if line.strip()]
+    key = re.compile(
+        r"(выпал|выиграл|получил|получен|поздравл|ваш приз|твой приз|nft|нфт|подар|gift|won|received|minted)",
+        re.IGNORECASE,
+    )
+    candidates = [line for line in lines if key.search(line) and len(line) <= 220]
+    result = candidates[0] if candidates else (lines[0] if lines else "(без текста)")
+    result = re.sub(r"\s+", " ", result).strip()
+    return result[:limit] + ("…" if len(result) > limit else "")
+
+
 def append_case_report(username, text):
     stamp = datetime.now(MOSCOW_TZ).strftime("%Y-%m-%d %H:%M")
     existing = ""
@@ -1140,8 +1153,8 @@ def append_case_report(username, text):
         existing = CASES_REPORT_FILE.read_text(encoding="utf-8").strip()
     if not existing or existing == "Пока ничего не выпадало.":
         existing = "🎁 ОТЧЁТ ПО КЕЙСАМ"
-    entry = f"[{stamp}] Бот: @{username}\n{(text or '(без текста)')[:900]}"
-    content = existing.rstrip() + "\n\n" + "-" * 30 + "\n\n" + entry
+    entry = f"[{stamp}] @{username}: {short_drop_text(text)}"
+    content = existing.rstrip() + "\n\n" + entry
     try:
         CASES_REPORT_FILE.write_text(content + "\n", encoding="utf-8")
     except Exception as e:
@@ -1154,13 +1167,9 @@ async def notify_case_result(client_, username, text, message_id=None):
         return
     if message_id is not None:
         case_notified_messages.add(key)
-    append_case_report(username, text)
-    body = (
-        "🎁 Возможный дроп в кейсе!\n"
-        f"Бот: @{username}\n"
-        f"Ссылка: https://t.me/{username}\n\n"
-        f"Сообщение бота:\n{(text or '(без текста)')[:900]}"
-    )
+    short = short_drop_text(text)
+    append_case_report(username, short)
+    body = f"🎁 @{username}: {short}"
     try:
         await client_.send_message("me", body, link_preview=False)
         log(f"📩 [Кейсы] @{username}: результат отправлен в Избранное")
@@ -1177,16 +1186,23 @@ async def sync_case_report_from_saved(client_):
     entries = []
     for msg in msgs or []:
         text = msg.message or ""
-        if "Возможный дроп в кейсе" not in text:
+        if not (text.startswith("🎁 @") or "Возможный дроп в кейсе" in text):
             continue
         date = getattr(msg, "date", None)
         stamp = date.astimezone(MOSCOW_TZ).strftime("%Y-%m-%d %H:%M") if date else ""
-        entries.append((stamp, text))
+        if text.startswith("🎁 @"):
+            short_line = text.replace("🎁 ", "", 1).strip()
+        else:
+            bot_match = re.search(r"Бот:\s*@(\S+)", text)
+            bot = bot_match.group(1) if bot_match else "?"
+            rest = text.split("Сообщение бота:", 1)[-1] if "Сообщение бота:" in text else text
+            short_line = f"@{bot}: {short_drop_text(rest)}"
+        entries.append((stamp, short_line))
     entries.sort(key=lambda x: x[0])
     if entries:
-        content = "🎁 ОТЧЁТ ПО КЕЙСАМ\n\n" + (
-            "\n\n" + "-" * 30 + "\n\n"
-        ).join(f"[{stamp}]\n{text}" for stamp, text in entries)
+        content = "🎁 ОТЧЁТ ПО КЕЙСАМ\n\n" + "\n".join(
+            f"[{stamp}] {short_line}" for stamp, short_line in entries
+        )
     else:
         content = "Пока ничего не выпадало."
     try:
@@ -1202,25 +1218,6 @@ def build_cases_report_text():
         text = CASES_REPORT_FILE.read_text(encoding="utf-8").strip()
     if not text or text == "Пока ничего не выпадало.":
         text = "🎁 Отчёт по кейсам\n\nПока ничего не выпадало."
-    state = load_case_state()
-    if state:
-        dates = [d for d in state.values() if isinstance(d, str)]
-        if dates:
-            text += f"\n\nПоследний запуск кейсов: {max(dates)} (МСК)"
-
-    statuses = load_case_status()
-    bots = read_case_bots()
-    if bots:
-        lines = ["", "📋 По каждому боту:"]
-        for username in bots:
-            info = statuses.get(username)
-            if not info:
-                lines.append(f"@{username}: ещё не запускался")
-            else:
-                lines.append(
-                    f"@{username}: {info.get('status', '?')} — {info.get('detail', '')[:400]}"
-                )
-        text += "\n" + "\n".join(lines)
     return text
 
 
@@ -1244,6 +1241,18 @@ def build_status_report_text():
         f"Ботов с кейсами: {len(read_case_bots())}\n"
         f"Последний запуск кейсов: {last} (МСК)"
     )
+
+
+def build_bots_report_text():
+    statuses = load_case_status()
+    lines = ["📋 Статусы ботов:"]
+    for username in read_case_bots():
+        info = statuses.get(username)
+        if not info:
+            lines.append(f"@{username}: ещё не запускался")
+        else:
+            lines.append(f"@{username}: {info.get('status', '?')} — {info.get('detail', '')[:250]}")
+    return "\n".join(lines)
 
 
 def _bot_api_sync(method, token, params=None, timeout=35):
@@ -1309,6 +1318,8 @@ async def report_bot_loop(client_):
                     answer = build_channels_report_text()
                 elif text.startswith("/status"):
                     answer = build_status_report_text()
+                elif text.startswith("/bots"):
+                    answer = build_bots_report_text()
                 else:
                     answer = build_cases_report_text()
                 await asyncio.to_thread(_bot_send_chunks_sync, REPORT_BOT_TOKEN, chat_id, answer)
@@ -1524,13 +1535,9 @@ async def notify_webapp_result(client_, username, text, screenshot_path):
     if key in case_notified_messages:
         return
     case_notified_messages.add(key)
-    append_case_report(username, text)
-    body = (
-        "🎁 [WebApp] Возможный дроп в кейсе!\n"
-        f"Бот: @{username}\n"
-        f"Ссылка: https://t.me/{username}\n\n"
-        f"Текст мини-аппа:\n{(text or '(нет текста)')[:900]}"
-    )
+    short = short_drop_text(text)
+    append_case_report(username, short)
+    body = f"🎁 @{username}: {short}"
     try:
         await client_.send_file("me", screenshot_path, caption=body[:1000])
         log(f"📩 [Кейсы WebApp] @{username}: результат со скриншотом отправлен в Избранное")
