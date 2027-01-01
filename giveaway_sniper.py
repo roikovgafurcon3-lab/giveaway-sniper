@@ -189,10 +189,9 @@ CASE_BLOCK_BUTTON_RE = re.compile(
     re.IGNORECASE,
 )
 CASE_RESULT_RE = re.compile(
-    r"(выпал\w*|выиграл\w*|выигрыш\w*|поздравля\w*|получил\w*|получен\w*|"
-    r"вам достал\w*|ваш приз|твой приз|you (?:won|got|received)|congrat\w*|"
-    r"minted|t\.me/nft/|(?:nft|нфт)[^\n]{0,40}(?:получ|выпал|ваш|твой|mint)|"
-    r"подар\w*[^\n]{0,30}(?:выпал|получ))",
+    r"(выпал\w*|выиграл\w*|вам достал\w*|ваш приз|твой приз|"
+    r"поздравля\w*|получил\w*|получен[оаы]?\b|"
+    r"you (?:won|got|received)|congrat\w*|minted|t\.me/nft/)",
     re.IGNORECASE,
 )
 
@@ -1161,6 +1160,23 @@ def append_case_report(username, text):
         log(f"⚠️ [Кейсы] не удалось записать отчёт: {type(e).__name__}: {e}")
 
 
+async def send_report_to_bot(text):
+    if not REPORT_BOT_TOKEN or not REPORT_BOT_ALLOWED_USER:
+        log("⚠️ [Отчёт] REPORT_BOT_TOKEN или REPORT_BOT_ALLOWED_USER не заданы")
+        return False
+    try:
+        await asyncio.to_thread(
+            _bot_send_chunks_sync,
+            REPORT_BOT_TOKEN,
+            REPORT_BOT_ALLOWED_USER,
+            text,
+        )
+        return True
+    except Exception as e:
+        log(f"⚠️ [Отчёт] не удалось отправить в бота: {type(e).__name__}: {e}")
+        return False
+
+
 async def notify_case_result(client_, username, text, message_id=None):
     key = (username.casefold(), message_id)
     if message_id is not None and key in case_notified_messages:
@@ -1170,11 +1186,8 @@ async def notify_case_result(client_, username, text, message_id=None):
     short = short_drop_text(text)
     append_case_report(username, short)
     body = f"🎁 @{username}: {short}"
-    try:
-        await client_.send_message("me", body, link_preview=False)
-        log(f"📩 [Кейсы] @{username}: результат отправлен в Избранное")
-    except Exception as e:
-        log(f"⚠️ [Кейсы] @{username}: не удалось отправить в Избранное: {type(e).__name__}: {e}")
+    if await send_report_to_bot(body):
+        log(f"📩 [Кейсы] @{username}: результат отправлен в отчёт-бота")
 
 
 async def sync_case_report_from_saved(client_):
@@ -1186,17 +1199,11 @@ async def sync_case_report_from_saved(client_):
     entries = []
     for msg in msgs or []:
         text = msg.message or ""
-        if not (text.startswith("🎁 @") or "Возможный дроп в кейсе" in text):
+        if not text.startswith("🎁 @"):
             continue
         date = getattr(msg, "date", None)
         stamp = date.astimezone(MOSCOW_TZ).strftime("%Y-%m-%d %H:%M") if date else ""
-        if text.startswith("🎁 @"):
-            short_line = text.replace("🎁 ", "", 1).strip()
-        else:
-            bot_match = re.search(r"Бот:\s*@(\S+)", text)
-            bot = bot_match.group(1) if bot_match else "?"
-            rest = text.split("Сообщение бота:", 1)[-1] if "Сообщение бота:" in text else text
-            short_line = f"@{bot}: {short_drop_text(rest)}"
+        short_line = text.replace("🎁 ", "", 1).strip()
         entries.append((stamp, short_line))
     entries.sort(key=lambda x: x[0])
     if entries:
@@ -1538,16 +1545,8 @@ async def notify_webapp_result(client_, username, text, screenshot_path):
     short = short_drop_text(text)
     append_case_report(username, short)
     body = f"🎁 @{username}: {short}"
-    try:
-        await client_.send_file("me", screenshot_path, caption=body[:1000])
-        log(f"📩 [Кейсы WebApp] @{username}: результат со скриншотом отправлен в Избранное")
-    except Exception as e:
-        log(f"⚠️ [Кейсы WebApp] @{username}: send_file не сработал: {type(e).__name__}: {e}")
-        try:
-            await client_.send_message("me", body, link_preview=False)
-            log(f"📩 [Кейсы WebApp] @{username}: результат отправлен в Избранное")
-        except Exception as e2:
-            log(f"⚠️ [Кейсы WebApp] @{username}: не удалось уведомить: {type(e2).__name__}: {e2}")
+    if await send_report_to_bot(body):
+        log(f"📩 [Кейсы WebApp] @{username}: результат отправлен в отчёт-бота")
     try:
         os.remove(screenshot_path)
     except Exception:
@@ -1616,7 +1615,7 @@ async def open_case_in_webapp(client_, username, bot_entity, button_url, mode):
             clicked_texts = []
             for _ in range(WEBAPP_MAX_CLICKS):
                 clicked_text = await click_webapp_free_button(page)
-                if clicked_text:
+                if clicked_text and clicked_text not in clicked_texts:
                     clicked_texts.append(clicked_text)
                     await page.wait_for_timeout(int(WEBAPP_WAIT_AFTER_CLICK * 1000))
                 else:
@@ -1630,7 +1629,7 @@ async def open_case_in_webapp(client_, username, bot_entity, button_url, mode):
             await browser.close()
 
         buttons_preview = " | ".join(visible_buttons[:20])
-        if clicked_texts or CASE_RESULT_RE.search(page_text or ""):
+        if CASE_RESULT_RE.search(page_text or ""):
             set_case_status(
                 username,
                 "webapp_result",
