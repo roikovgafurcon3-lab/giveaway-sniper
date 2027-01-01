@@ -180,12 +180,19 @@ WEBAPP_WAIT_AFTER_CLICK = float(os.getenv("WEBAPP_WAIT_AFTER_CLICK", "2.5"))
 
 CASE_FREE_BUTTON_RE = re.compile(
     r"(бесплат\w*|free|ежеднев\w*|daily|открыть\s+кейс|open\s+case|"
-    r"забрать|получить\s+кейс|открыть\s+бесплат|free\s+case|кейс\s+бесплат)",
+    r"забрать|получить\s+кейс|открыть\s+бесплат|free\s+case|кейс\s+бесплат|"
+    r"подписаться|подпишись|вступить|вступи|проверить|проверк|участвовать|"
+    r"join|subscribe|check|participate)",
     re.IGNORECASE,
 )
 CASE_BLOCK_BUTTON_RE = re.compile(
     r"(купить|buy|пополн|депозит|deposit|оплат|pay|stars|звезд|ton|gram|"
-    r"ставк|bet|приглас|invite|реферал|referral)",
+    r"ставк|bet|приглас|invite|реферал|referral|отправ|друз|подел|share)",
+    re.IGNORECASE,
+)
+CASE_INVITE_RE = re.compile(
+    r"(пригласи|пригласить|отправь\s+друзьям|отправить\s+друзьям|"
+    r"поделиться\s+с\s+друг|приведи\s+друз|invite\s+friend|referral|реферал)",
     re.IGNORECASE,
 )
 CASE_RESULT_RE = re.compile(
@@ -1403,6 +1410,86 @@ async def scan_case_messages(client_, username, entity):
             await notify_case_result(client_, username, text, msg.id)
 
 
+def extract_url_buttons(msg):
+    out = []
+    for row in (getattr(msg, "buttons", None) or []):
+        for btn in row:
+            raw = getattr(btn, "button", None)
+            url = getattr(raw, "url", None) or getattr(btn, "url", None)
+            text = getattr(btn, "text", None) or getattr(raw, "text", None) or ""
+            if url:
+                out.append((url, text))
+    return out
+
+
+async def notify_invite_once(username, detail=""):
+    key = (username.casefold(), "invite")
+    if key in case_notified_messages:
+        return
+    case_notified_messages.add(key)
+    set_case_status(username, "invite_required", detail or "нужно пригласить друга/отправить друзьям")
+    await send_report_to_bot(
+        f"⚠️ @{username}: нужно пригласить друга/отправить друзьям — сделай вручную"
+    )
+
+
+async def handle_bot_conditions(client_, username, entity):
+    invited = False
+    for _ in range(2):
+        try:
+            msgs = await client_.get_messages(entity, limit=8)
+        except Exception:
+            break
+        acted = False
+        for msg in reversed(msgs or []):
+            text = msg.message or ""
+            if CASE_INVITE_RE.search(text):
+                invited = True
+            for url, btn_text in extract_url_buttons(msg):
+                context = f"{text} {btn_text}".lower()
+                if not re.search(r"(подпис|вступ|канал|чат|услови|join|subscribe|провер)", context):
+                    continue
+                m = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)", url)
+                if not m:
+                    continue
+                target_name = m.group(1)
+                if target_name.lower() in ("joinchat", username.lower()):
+                    continue
+                try:
+                    target = await resolve_identifier(client_, "@" + target_name)
+                except Exception as e:
+                    log(f"⚠️ [Кейсы] @{username}: условие-канал @{target_name} не найден: {type(e).__name__}: {e}")
+                    continue
+                if not isinstance(target, Channel) or not getattr(target, "broadcast", False):
+                    continue
+                if getattr(target, "left", True):
+                    await ensure_joined(client_, target, force=True)
+                    log(f"✅ [Кейсы] @{username}: выполнил условие — подписка на @{target_name}")
+                await mute_dialog(client_, target, f"@{target_name}")
+                await archive_dialog(client_, target, f"@{target_name}")
+                acted = True
+            for btn_text in iter_callback_buttons(msg):
+                low = btn_text.lower()
+                if CASE_INVITE_RE.search(low) or CASE_BLOCK_BUTTON_RE.search(low):
+                    continue
+                if re.search(
+                    r"(проверить|проверк|я\s+подписался|подписался|готово|продолжить|участвовать|check|continue)",
+                    low,
+                ):
+                    try:
+                        await msg.click(text=btn_text)
+                        log(f"✅ [Кейсы] @{username}: нажал условие «{btn_text}»")
+                        acted = True
+                    except Exception as e:
+                        log(f"⚠️ [Кейсы] @{username}: условие «{btn_text}» не нажалось: {type(e).__name__}: {e}")
+        if invited:
+            return "invite"
+        if not acted:
+            break
+        await asyncio.sleep(1.5)
+    return "invite" if invited else "ok"
+
+
 async def click_case_buttons(client_, username, entity):
     clicked = 0
     for _ in range(CASES_MAX_CLICKS):
@@ -1637,12 +1724,19 @@ async def open_case_in_webapp(client_, username, bot_entity, button_url, mode):
             )
             await notify_webapp_result(client_, username, page_text, screenshot_path)
         else:
-            log(f"🌐 [Кейсы WebApp] @{username}: мини-апп открыт, бесплатная кнопка не найдена")
-            set_case_status(
-                username,
-                "webapp_no_free_button",
-                f"кнопки на странице: {buttons_preview}; текст: {(page_text or '')[:250]}",
-            )
+            if CASE_INVITE_RE.search(page_text or ""):
+                log(f"🌐 [Кейсы WebApp] @{username}: требуется пригласить друга — вручную")
+                await notify_invite_once(
+                    username,
+                    f"кнопки: {buttons_preview}; текст: {(page_text or '')[:250]}",
+                )
+            else:
+                log(f"🌐 [Кейсы WebApp] @{username}: мини-апп открыт, бесплатная кнопка не найдена")
+                set_case_status(
+                    username,
+                    "webapp_no_free_button",
+                    f"кнопки на странице: {buttons_preview}; текст: {(page_text or '')[:250]}",
+                )
             try:
                 os.remove(screenshot_path)
             except Exception:
@@ -1746,6 +1840,9 @@ async def run_daily_cases(client_):
             continue
 
         await asyncio.sleep(CASES_WAIT_AFTER_START)
+        condition = await handle_bot_conditions(client_, username, entity)
+        if condition == "invite":
+            await notify_invite_once(username, "бот просит пригласить друга/отправить друзьям")
         clicked = await click_case_buttons(client_, username, entity)
         if clicked > 0:
             set_case_status(username, "callback_clicked", f"нажато callback-кнопок: {clicked}")
